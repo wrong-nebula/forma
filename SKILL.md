@@ -77,6 +77,7 @@ EOF
 
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
+  - `fillet=r` on any boolean rounds the seam where the two solids meet: `plate | add(boss, fillet=0.1)` blends the boss into the plate, `| cut(cyl(0.5, 1), fillet=0.05)` rounds the rim of the hole. `segs=6` sets the smoothness (`segs=1` is a chamfer). The seam must be a simple closed loop, and an over-large radius is an error.
 - **Features:**
   - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
   - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.
@@ -118,6 +119,12 @@ head = cyl(0.7, 0.4, segs=6, z0=0)
 shank = thread(0.32, 0.42, 0.16, 6) | align_z0(0.38)
 bolt = head | add(shank)
   | mat("titanium", color=(0.74, 0.78, 0.84), metallic=0.92, roughness=0.22)
+```
+
+### Filleted Boss on a Plate (Blend Between Two Forms)
+```forma
+plate = box(3, 2, 0.4, z0=0) | cut(cyl(0.3, 1.0), at=[(-1.1,0,0.2), (1.1,0,0.2)], fillet=0.05)
+part = plate | add(cyl(0.6, 1.0, z0=0.38), fillet=0.15)
 ```
 
 ### Ceramic Mug (Shell + Arc Handle)

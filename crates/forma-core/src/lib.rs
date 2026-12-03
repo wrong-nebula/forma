@@ -13,6 +13,7 @@ pub mod boolean;
 pub mod curves;
 pub mod deform;
 pub mod export;
+pub mod fillet;
 pub mod import;
 pub mod invariants;
 pub mod math;
