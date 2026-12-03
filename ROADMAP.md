@@ -15,6 +15,7 @@ A quick look at what works today, what's up next, and where to jump in. See [`CO
 |---|---|---|---|
 | **Core & Craftsmanship** | Curved-tool fuzzing, bevel clamping, `--critique` lint, `assert` spatial contracts, `def` macros, cutaway/wire previews | [`contribute/craftsmanship.md`](contribute/craftsmanship.md) | [Milestone #1](https://github.com/wrong-nebula/forma/milestone/1) |
 | **3D Printing (`forma-print`)** | Opt-in crate: DFM checks, 16+ printer profiles, visual heatmaps, auto-orient, multi-color AMS/MMU `.3mf`, splitting & nesting | [`contribute/forma-print.md`](contribute/forma-print.md) | [Milestone #2](https://github.com/wrong-nebula/forma/milestone/2) |
+| **FEM Workbench (`forma-fem`)** | Opt-in crate (v0.1 shipped): linear static study — material library, fixed/roller fixtures, force/pressure/gravity on selectors, voxel C3D8I-style hexes, PCG solver, von Mises/displacement/FOS plots, VTK. Next: conforming boundary, modal & thermal studies, MCP | [`contribute/forma-fem.md`](contribute/forma-fem.md) | — |
 | **Unreal Engine (`forma-ue`)** | Opt-in crate: `UCX_`/`UBX_` collision hulls, lightmap UV2, auto-LODs, pure-Rust `.usda` (OpenUSD) | [`contribute/forma-ue.md`](contribute/forma-ue.md) | [Milestone #3](https://github.com/wrong-nebula/forma/milestone/3) |
 
 *Later / Deferred:* Curvature-aligned quad retopology (`forma-retopo`) — feasibility note in [`contribute/retopo.md`](contribute/retopo.md).
