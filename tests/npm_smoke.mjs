@@ -11,6 +11,8 @@ const ROOT = join(__dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "forma-npm-test-"));
 
 try {
+  await import("./wasm_loader_retry.mjs");
+
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
   assert.ok(specPipe.includes("Forma-Pipe"), "specPipe contains Forma-Pipe");
