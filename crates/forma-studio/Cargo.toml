@@ -1,0 +1,15 @@
+[package]
+name = "forma-studio"
+version.workspace = true
+edition.workspace = true
+description = "Live Forma-Pipe editor with a GPU 3D viewport"
+
+[[bin]]
+name = "forma-studio"
+path = "src/main.rs"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+bytemuck = { version = "1", features = ["derive"] }
