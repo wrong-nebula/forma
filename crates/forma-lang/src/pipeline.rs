@@ -147,7 +147,8 @@ enum Val {
     Bool(bool),
     Str(String),
     List(Vec<Val>),
-    Mesh(PolyMesh),
+    /// A mesh plus, while tracing for CAD export, the script variable that holds its exact twin.
+    Mesh(PolyMesh, Option<String>),
 }
 
 impl Val {
@@ -214,7 +215,7 @@ impl Val {
     }
     fn as_mesh(&self, ctx: &str) -> Result<PolyMesh, String> {
         match self {
-            Val::Mesh(m) => Ok(m.clone()),
+            Val::Mesh(m, _) => Ok(m.clone()),
             _ => Err(format!("{ctx}: expected mesh")),
         }
     }
@@ -348,6 +349,106 @@ struct Parser<'a> {
     stmts: usize,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
+    trace: Option<Trace>,
+}
+
+/// Steps with no exact CAD equivalent: the traced script embeds Forma's own mesh for their result.
+const MESH_ONLY: &[&str] = &[
+    "subsurf", "subdiv", "decimate", "lod", "deform", "remesh", "solidify", "bisect", "extrude", "inset",
+    "loft", "sweep", "text3d", "text", "load", "import",
+];
+/// Steps rebuilt exactly when the CAD kernel manages it, with Forma's mesh embedded as a fallback.
+const MESH_BACKED: &[&str] = &["thread", "helix"];
+/// Steps that only change shading or UVs and leave the solid untouched.
+const SHADING_ONLY: &[&str] = &["smooth", "flat", "unwrap", "uv"];
+const PY_KEYWORDS: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else",
+    "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
+    "or", "pass", "raise", "return", "try", "while", "with", "yield", "None", "True", "False",
+];
+
+/// Step-by-step record of a Forma-Pipe evaluation, written as calls into the FreeCAD runtime
+/// (`freecad_prelude.py`). Every mesh-producing step becomes one `_N = op(args)` line.
+#[derive(Default)]
+pub struct Trace {
+    pub(crate) lines: Vec<String>,
+    pub(crate) meshes: Vec<PolyMesh>,
+    /// Latest script variable assigned to each named part.
+    pub(crate) parts: HashMap<String, String>,
+    /// Set when the script rewound scene state (`rollback`/`undo`); part variables are then unreliable.
+    pub(crate) rewound: bool,
+    next: usize,
+}
+
+impl Trace {
+    fn fresh(&mut self) -> String {
+        self.next += 1;
+        format!("_{}", self.next)
+    }
+
+    /// Variable holding `mesh`: its traced twin if it has one, otherwise the embedded mesh itself.
+    pub(crate) fn sym_of(&mut self, mesh: &PolyMesh, sym: &Option<String>) -> String {
+        if let Some(s) = sym {
+            return s.clone();
+        }
+        let var = self.fresh();
+        self.lines.push(format!("{var} = mesh({})", self.meshes.len()));
+        self.meshes.push(mesh.clone());
+        var
+    }
+
+    fn py(&mut self, v: &Val) -> String {
+        match v {
+            Val::Num(n) => format!("{n}"),
+            Val::Bool(b) => (if *b { "True" } else { "False" }).to_string(),
+            Val::Str(s) => format!("{s:?}"),
+            Val::Mesh(m, sym) => self.sym_of(m, sym),
+            Val::List(items) => {
+                let inner: Vec<String> = items.iter().map(|it| self.py(it)).collect();
+                if items.len() > 1 && items.iter().all(|it| matches!(it, Val::Num(_))) {
+                    format!("({})", inner.join(", "))
+                } else {
+                    format!("[{}]", inner.join(", "))
+                }
+            }
+        }
+    }
+
+    fn args(&mut self, first: Option<&str>, pos: &[Val], kw: &HashMap<String, Val>) -> String {
+        let mut out: Vec<String> = first.iter().map(|s| s.to_string()).collect();
+        for v in pos {
+            out.push(self.py(v));
+        }
+        let mut keys: Vec<&String> = kw.keys().filter(|k| !PY_KEYWORDS.contains(&k.as_str())).collect();
+        keys.sort();
+        for k in keys {
+            let v = self.py(&kw[k]);
+            out.push(format!("{k}={v}"));
+        }
+        out.join(", ")
+    }
+
+    fn emit(&mut self, name: &str, base: Option<&str>, args: &str, out: &PolyMesh) -> String {
+        if let (true, Some(b)) = (SHADING_ONLY.contains(&name), base) {
+            return b.to_string();
+        }
+        let var = self.fresh();
+        if MESH_ONLY.contains(&name) {
+            let like = base.map(|b| format!(", like={b}")).unwrap_or_default();
+            self.lines.push(format!(
+                "{var} = mesh({}{like})  # {name}: no exact CAD equivalent, tessellated by Forma",
+                self.meshes.len()
+            ));
+            self.meshes.push(out.clone());
+        } else if MESH_BACKED.contains(&name) {
+            let sep = if args.is_empty() { "" } else { ", " };
+            self.lines.push(format!("{var} = {name}({args}{sep}_mesh={})", self.meshes.len()));
+            self.meshes.push(out.clone());
+        } else {
+            self.lines.push(format!("{var} = {name}({args})"));
+        }
+        var
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -411,8 +512,14 @@ impl<'a> Parser<'a> {
                 self.bump(); // ident
                 self.bump(); // '='
                 let val = self.parse_pipe()?;
-                if let Val::Mesh(ref m) = val {
+                if let Val::Mesh(ref m, ref sym) = val {
                     self.scene.set_part(name.clone(), m.clone()).map_err(|e| e.to_string())?;
+                    if let Some(t) = self.trace.as_mut() {
+                        match sym {
+                            Some(s) => t.parts.insert(name.clone(), s.clone()),
+                            None => t.parts.remove(&name),
+                        };
+                    }
                 }
                 self.vars.insert(name, val);
                 return Ok(());
@@ -420,9 +527,12 @@ impl<'a> Parser<'a> {
         }
         let val = self.parse_pipe()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
-        if let Val::Mesh(m) = val {
+        if let Val::Mesh(m, sym) = val {
             if self.scene.part_names().is_empty() {
                 self.scene.set_part("result", m).map_err(|e| e.to_string())?;
+                if let (Some(t), Some(s)) = (self.trace.as_mut(), sym) {
+                    t.parts.insert("result".to_string(), s);
+                }
             }
         }
         Ok(())
@@ -440,9 +550,8 @@ impl<'a> Parser<'a> {
                     other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
                 };
                 let (pos_args, kw_args) = self.parse_call_args()?;
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
-                let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
-                cur = Val::Mesh(next_mesh);
+                let ctx = format!("line {line}: pipe into '{op_name}'");
+                cur = self.traced_op(cur, &op_name, pos_args, kw_args, line, &ctx)?;
             }
             Ok(cur)
         })();
@@ -545,7 +654,7 @@ impl<'a> Parser<'a> {
                         if let Some(v) = self.vars.get(&id) {
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
-                            Ok(Val::Mesh((**m).clone()))
+                            Ok(Val::Mesh((**m).clone(), None))
                         } else if matches!(
                             id.as_str(),
                             "vertical"
@@ -694,10 +803,16 @@ impl<'a> Parser<'a> {
             "rollback" => {
                 let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
                 self.scene.rollback(tag).map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(t) = self.trace.as_mut() {
+                    t.rewound = true;
+                }
                 return Ok(Val::Bool(true));
             }
             "undo" => {
                 self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(t) = self.trace.as_mut() {
+                    t.rewound = true;
+                }
                 return Ok(Val::Bool(true));
             }
             "del" | "remove" => {
@@ -715,13 +830,13 @@ impl<'a> Parser<'a> {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let base = rest.remove(0).as_mesh(&ctx)?;
-                let out = self.apply_pipe_op(base, name, rest, kw, line)?;
-                return Ok(Val::Mesh(out));
+                let base = rest.remove(0);
+                return self.traced_op(base, name, rest, kw, line, &ctx);
             }
             _ => {}
         }
 
+        let traced_args = self.trace.as_mut().map(|t| t.args(None, &pos, &kw));
         let op_id = self.scene.next_op();
         let mut mesh = match name {
             "box" => {
@@ -1005,7 +1120,38 @@ impl<'a> Parser<'a> {
                 mesh.translate(Vec3::new(0.0, 0.0, z0 - bb.min.z));
             }
         }
-        Ok(Val::Mesh(mesh))
+        let sym = match (self.trace.as_mut(), traced_args) {
+            (Some(t), Some(args)) => Some(t.emit(name, None, &args, &mesh)),
+            _ => None,
+        };
+        Ok(Val::Mesh(mesh, sym))
+    }
+
+    /// Apply a pipeline op to `base`, recording the step when tracing.
+    fn traced_op(
+        &mut self,
+        base: Val,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let (mesh, sym) = match base {
+            Val::Mesh(m, s) => (m, s),
+            _ => return Err(format!("{ctx}: expected mesh")),
+        };
+        let call = self.trace.as_mut().map(|t| {
+            let b = t.sym_of(&mesh, &sym);
+            let args = t.args(Some(&b), &pos, &kw);
+            (b, args)
+        });
+        let out = self.apply_pipe_op(mesh, op_name, pos, kw, line)?;
+        let sym = match (self.trace.as_mut(), call) {
+            (Some(t), Some((b, args))) => Some(t.emit(op_name, Some(&b), &args, &out)),
+            _ => None,
+        };
+        Ok(Val::Mesh(out, sym))
     }
 
     fn apply_pipe_op(
@@ -1327,6 +1473,23 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         stmts: 0,
         scene,
         vars: HashMap::new(),
+        trace: None,
     };
     p.run()
+}
+
+/// Evaluate like [`eval_pipe`] while recording every modelling step for exact CAD export.
+pub fn eval_pipe_traced(scene: &mut Scene, src: &str) -> Result<Trace, String> {
+    let toks = tokenize(src)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+        stmts: 0,
+        scene,
+        vars: HashMap::new(),
+        trace: Some(Trace::default()),
+    };
+    p.run()?;
+    Ok(p.trace.take().unwrap_or_default())
 }

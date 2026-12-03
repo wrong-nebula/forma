@@ -28,6 +28,7 @@ cargo build --release
 ./target/release/forma spec --gbnf
 
 # Evaluate a Forma-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint
+# Exact analytic CAD (not faceted): --out part.FCMacro | --out part.FCStd | --exact --out part.step (needs freecadcmd)
 ./target/release/forma eval --strict --out part.glb --render preview.png --draw blueprint.svg script.forma
 
 # Run stdio MCP server (4 tools: eval, inspect, tx, export)

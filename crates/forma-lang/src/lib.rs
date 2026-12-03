@@ -6,6 +6,7 @@
 //!   (`box f 4 2 .4` / `sub f cyl .5 1 @ ...`).
 
 pub mod compact;
+pub mod freecad;
 pub mod pipeline;
 
 use forma_core::{Observation, Scene};

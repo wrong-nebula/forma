@@ -48,7 +48,7 @@ EOF
 2. **Checkpoint before risky ops (MCP).** Call `tx(action="checkpoint", tag="base")` before complex cuts/bevels so you can roll back in O(1).
 3. **Write declarative `Forma-Pipe`.** Chain operations with `|`. Intermediate named parts still appear in the spatial diff (`parts=N`), while the **last assigned variable** is exported by default (or pass `part` in MCP `export` to pick a specific part).
 4. **Always evaluate with `--strict` / `strict: true`.** Verify the returned spatial diff reports `WT=ok` and `NM=0`, plus exact `bbox` / `size` / `section` / `clearance`.
-5. **Visually inspect & export.** Render a 4-view `.png` (`--render preview.png`) to confirm proportions visually, then export `.glb` (PBR + triplanar UVs), `.step`, `.3mf`, `.stl`, `.obj`, `.blend` (native CLI with Blender installed), or `.svg` blueprint (`--draw blueprint.svg`).
+5. **Visually inspect & export.** Render a 4-view `.png` (`--render preview.png`) to confirm proportions visually, then export `.glb` (PBR + triplanar UVs), `.step`, `.3mf`, `.stl`, `.obj`, `.blend` (native CLI with Blender installed), or `.svg` blueprint (`--draw blueprint.svg`). For CAD tools that need true curved surfaces instead of facets, use the exact FreeCAD export (section 5).
 
 ---
 
@@ -130,7 +130,29 @@ mug = body | add(handle)
 
 ---
 
-## 5. Troubleshooting & Best Practices
+## 5. Exact CAD Export (FreeCAD)
+
+`.glb`/`.stl`/`.obj` and the plain `.step` are faceted (a `cyl` is a 32-sided prism). For true analytic geometry, the CLI replays the script's modelling steps in FreeCAD's OpenCASCADE kernel (Forma-Pipe dialect, CLI only):
+
+```bash
+forma eval --strict --out part.FCMacro part.forma        # standalone FreeCAD Python macro (no FreeCAD needed to write it)
+forma eval --strict --out part.FCStd part.forma          # FreeCAD document (runs the macro in freecadcmd)
+forma eval --strict --exact --out part.step part.forma   # analytic STEP (also .brep, .iges)
+```
+
+The bridge prints one line per part to verify against the mesh diagnostics, e.g. `freecad: flange type=Solid valid=True vol=2.5717 size=[4.000,2.000,0.400] faces=11 (Cylinder:5 Plane:6)`. Set `FREECAD_BIN` if `freecadcmd` is not on `PATH`.
+
+- **Units:** metres become millimetres (`S = 1000.0` at the top of the macro), matching the plain `.step` export.
+- **Round vs. polygonal:** `cyl`/`cone`/`pipe` are round unless `segs=` is given explicitly and is `<= 12` (`segs=6` stays a true hex prism).
+- **Bevel:** `segs=1` is a chamfer, `segs>=2` a true fillet of radius `w`. Widths are not clamped as in the mesh kernel; an oversized bevel is an error.
+- **Shell:** a real uniform-thickness offset, so inner corners of a beveled enclosure differ slightly from the mesh preview.
+- **Thread:** a true helical sweep of the same trapezoid profile, without the mesh's end run-out.
+- **Tessellated steps:** `subsurf`, `decimate`, `deform`, `remesh`, `solidify`, `bisect`, `extrude`/`inset` (faces), `loft`, `sweep`, `text3d` and `load` have no exact equivalent. Forma embeds its mesh for that step only and later steps continue exactly on top of it; the CLI reports how many steps stayed tessellated.
+- **Non-uniform `scale`** turns analytic faces into NURBS (still exact, no longer cylinders/planes).
+
+---
+
+## 6. Troubleshooting & Best Practices
 
 - **Through-cuts:** Always make cutting cylinders/boxes taller than the target solid (e.g., cut a `0.4`-thick plate with a `1.0`-tall cylinder) to avoid grazing coplanar ambiguity.
 - **Overlapping joins:** When joining two solids with `add()` (like a bolt head + thread or mug body + handle), overlap them slightly (`0.02` units) rather than kissing at an exact zero-thickness plane.

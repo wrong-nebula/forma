@@ -16,14 +16,20 @@ fn print_help() {
         "forma 0.4.1 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend|FCMacro|FCStd)] [--exact] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
            forma render [--size 512] --out preview.png [file|-]\n\
            forma draw --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--gbnf]\n\
            forma --help\n\
          \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+         emits compact spatial/topological diagnostics to stdout, and exports deterministically.\n\
+         \n\
+         EXACT CAD (true cylinders/cones/fillets instead of facets, Forma-Pipe only):\n\
+           --out part.FCMacro        standalone FreeCAD Python macro (also .py)\n\
+           --out part.FCStd          FreeCAD document, built by running the macro in freecadcmd\n\
+           --exact --out part.step   analytic STEP (also .brep, .iges) via freecadcmd\n\
+           Set FREECAD_BIN if freecadcmd is not on PATH."
     );
 }
 
@@ -60,6 +66,82 @@ fn export_with_blend_bridge(scene: &Scene, out: &PathBuf) -> Result<(), String> 
     } else {
         scene.export(out, None).map(|_| ()).map_err(|e| e.to_string())
     }
+}
+
+/// Exact-geometry export through FreeCAD. Returns report lines for the caller to print.
+/// `.fcmacro`/`.py` only write the macro; other formats run it in headless FreeCAD.
+fn export_freecad(src: &str, dialect: Dialect, out: &PathBuf, ext: &str) -> Result<Vec<String>, String> {
+    if dialect != Dialect::Pipe {
+        return Err("exact FreeCAD export supports the pipe dialect only".into());
+    }
+    let script = forma_lang::freecad::pipe_to_freecad(&mut Scene::new(), src)?;
+    let mut report = Vec::new();
+    let fallbacks = forma_lang::freecad::mesh_fallback_count(&script);
+    if fallbacks > 0 {
+        report.push(format!("freecad: {fallbacks} step(s) have no exact CAD equivalent and stay tessellated"));
+    }
+    if ext == "fcmacro" || ext == "py" {
+        std::fs::write(out, script).map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
+
+    let tmp = out.with_extension("tmp_forma.py");
+    std::fs::write(&tmp, script).map_err(|e| e.to_string())?;
+    let abs_out = std::env::current_dir().map(|d| d.join(out)).unwrap_or_else(|_| out.clone());
+    let _ = std::fs::remove_file(&abs_out);
+    let bins: Vec<String> = match std::env::var("FREECAD_BIN") {
+        Ok(b) => vec![b],
+        Err(_) => vec!["freecadcmd".into(), "FreeCADCmd".into()],
+    };
+    let mut run = None;
+    for bin in &bins {
+        match Command::new(bin)
+            .arg(&tmp)
+            .env("FORMA_FREECAD_OUT", &abs_out)
+            .stdin(process::Stdio::null())
+            .output()
+        {
+            Ok(o) => {
+                run = Some(o);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("failed to run {bin}: {e}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let run = run.ok_or_else(|| {
+        format!(
+            "FreeCAD not found (tried {}); set FREECAD_BIN, or write --out part.FCMacro and run it in FreeCAD",
+            bins.join(", ")
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let mut done = false;
+    for l in stdout.lines() {
+        if let Some(rest) = l.strip_prefix("FORMA part=") {
+            report.push(format!("freecad: {rest}"));
+        } else if l.trim() == "FORMA done" {
+            done = true;
+        }
+    }
+    if !done || !abs_out.exists() {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        let detail: Vec<&str> = stdout
+            .lines()
+            .chain(stderr.lines())
+            .filter(|l| !l.starts_with("FORMA ") && !l.trim().is_empty())
+            .collect();
+        // FreeCAD reports a failed macro on one "Exception while processing file" line
+        let errors: Vec<&str> = detail.iter().copied().filter(|l| l.contains("Exception") || l.contains("Error")).collect();
+        let detail = if errors.is_empty() { detail } else { errors };
+        let tail = detail[detail.len().saturating_sub(4)..].join(" | ");
+        return Err(format!("FreeCAD could not rebuild the model exactly: {tail}"));
+    }
+    Ok(report)
 }
 
 fn main() {
@@ -133,6 +215,7 @@ fn main() {
     let mut strict = true;
     let mut as_json = false;
     let mut export_scene = false;
+    let mut exact = false;
     let mut out_path: Option<PathBuf> = None;
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
@@ -207,6 +290,10 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--exact" => {
+                exact = true;
+                i += 1;
+            }
             arg => {
                 in_file = Some(arg.to_string());
                 i += 1;
@@ -237,8 +324,28 @@ fn main() {
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
+            let mut cad_report: Vec<String> = Vec::new();
             if let Some(ref out) = out_path {
-                if export_scene {
+                let ext = out
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                let via_freecad = matches!(ext.as_str(), "fcmacro" | "py" | "fcstd")
+                    || (exact && matches!(ext.as_str(), "step" | "stp" | "brep" | "brp" | "iges" | "igs"));
+                if exact && !via_freecad {
+                    eprintln!("ERR: --exact applies to .step, .brep and .iges output");
+                    process::exit(2);
+                }
+                if via_freecad {
+                    match export_freecad(&src, dialect, out, &ext) {
+                        Ok(lines) => cad_report = lines,
+                        Err(e) => {
+                            eprintln!("ERR: export failed: {e}");
+                            process::exit(1);
+                        }
+                    }
+                } else if export_scene {
                     match scene.export_scene_glb_bytes(true) {
                         Ok(bytes) => {
                             if let Err(e) = std::fs::write(out, bytes) {
@@ -269,9 +376,16 @@ fn main() {
                 }
             }
             if as_json {
-                println!("{}", serde_json::to_string(&obs).unwrap());
+                let mut v = serde_json::to_value(&obs).unwrap();
+                if !cad_report.is_empty() {
+                    v["freecad"] = serde_json::json!(cad_report);
+                }
+                println!("{v}");
             } else {
                 println!("{}", obs.text);
+                for l in &cad_report {
+                    println!("{l}");
+                }
             }
             if strict && !obs.ok {
                 process::exit(3);
