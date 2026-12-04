@@ -285,11 +285,11 @@ fn main() {
                     process::exit(2);
                 }
                 if is_render_cmd {
-                    render_path = Some(PathBuf::from(&args[i + 1]));
+                    set_path_once(&mut render_path, "--out", &args[i + 1]);
                 } else if is_draw_cmd {
-                    draw_path = Some(PathBuf::from(&args[i + 1]));
+                    set_path_once(&mut draw_path, "--out", &args[i + 1]);
                 } else {
-                    out_path = Some(PathBuf::from(&args[i + 1]));
+                    set_path_once(&mut out_path, "--out", &args[i + 1]);
                 }
                 i += 2;
             }
@@ -298,7 +298,7 @@ fn main() {
                     eprintln!("ERR: --render requires PNG path");
                     process::exit(2);
                 }
-                render_path = Some(PathBuf::from(&args[i + 1]));
+                set_path_once(&mut render_path, "--render", &args[i + 1]);
                 i += 2;
             }
             "--draw" => {
@@ -306,7 +306,7 @@ fn main() {
                     eprintln!("ERR: --draw requires SVG path");
                     process::exit(2);
                 }
-                draw_path = Some(PathBuf::from(&args[i + 1]));
+                set_path_once(&mut draw_path, "--draw", &args[i + 1]);
                 i += 2;
             }
             "--size" => {
@@ -520,4 +520,17 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+/// Store an output path, rejecting a second one: each output is written to a
+/// single file, so a repeated flag would otherwise drop the earlier path silently.
+fn set_path_once(slot: &mut Option<PathBuf>, flag: &str, value: &str) {
+    if let Some(prev) = slot {
+        eprintln!(
+            "ERR: {flag} given more than once ('{}' and '{value}'); each output takes one path",
+            prev.display()
+        );
+        process::exit(2);
+    }
+    *slot = Some(PathBuf::from(value));
 }
