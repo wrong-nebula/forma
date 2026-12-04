@@ -12,6 +12,58 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// Smallest preview edge length in pixels; smaller requests are rounded up to it.
+pub const MIN_RENDER_SIZE: usize = 128;
+
+/// Default largest preview edge length in pixels.
+///
+/// WASM builds keep 2048 because they run in memory-capped hosts (a 2048 px render needs about
+/// 45 MB, a 4096 px one about 170 MB, more than a 128 MB edge isolate holds). Native builds
+/// allow 16384 (about 1.2 GB), which still rejects typos like `--size 100000`.
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_MAX_RENDER_SIZE: usize = 2048;
+/// Default largest preview edge length in pixels (see the WASM variant for the rationale).
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_MAX_RENDER_SIZE: usize = 16384;
+
+/// Environment variable that overrides [`DEFAULT_MAX_RENDER_SIZE`] (native builds only).
+pub const MAX_RENDER_SIZE_ENV: &str = "FORMA_MAX_RENDER_SIZE";
+
+/// Parse a max-render-size override; `None`, non-numeric or below-minimum values fall back to
+/// [`DEFAULT_MAX_RENDER_SIZE`].
+pub fn parse_max_render_size(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v >= MIN_RENDER_SIZE)
+        .unwrap_or(DEFAULT_MAX_RENDER_SIZE)
+}
+
+/// Largest preview edge length this process renders: [`MAX_RENDER_SIZE_ENV`] if set to a valid
+/// size, else [`DEFAULT_MAX_RENDER_SIZE`].
+pub fn max_render_size() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        DEFAULT_MAX_RENDER_SIZE
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        parse_max_render_size(std::env::var(MAX_RENDER_SIZE_ENV).ok().as_deref())
+    }
+}
+
+/// The edge length a render request for `size` pixels actually produces.
+pub fn effective_render_size(size: usize) -> usize {
+    size.clamp(MIN_RENDER_SIZE, max_render_size().max(MIN_RENDER_SIZE))
+}
+
+/// A user-facing warning when `requested` exceeds the render size limit, else `None`.
+/// Rounding tiny requests up to [`MIN_RENDER_SIZE`] is not reported.
+pub fn render_size_clamp_warning(requested: usize) -> Option<String> {
+    let max = max_render_size();
+    (requested > max).then(|| {
+        format!("WARN: render size {requested} clamped to {max} px (raise the limit with {MAX_RENDER_SIZE_ENV}={requested})")
+    })
+}
+
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = RefCell::new(Framebuffer {
         w: 0,
@@ -521,7 +573,7 @@ fn render_views_to_png(
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
-    let size = size.clamp(128, 2048);
+    let size = effective_render_size(size);
     let half = size / 2;
 
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
@@ -814,7 +866,7 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
 /// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
 /// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
-    let size = size.clamp(128, 2048);
+    let size = effective_render_size(size);
     let half = size / 2;
     let views: [ViewSpec<'_>; 4] = [
         ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
@@ -831,7 +883,7 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
-    let size = size.clamp(128, 2048);
+    let size = effective_render_size(size);
     let vp = (0, 0, size as i32, size as i32);
     match view.to_ascii_lowercase().as_str() {
         "quad" | "all" => render_quad_png_bytes(mesh, size),
