@@ -39,7 +39,7 @@ fn print_help() {
            --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
-           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --size PX             Preview PNG size in pixels (default: 512; max 16384, set FORMA_MAX_RENDER_SIZE to change)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
@@ -444,6 +444,9 @@ fn main() {
                 if let Err(e) = res {
                     eprintln!("ERR: render failed: {e}");
                     process::exit(1);
+                }
+                if let Some(warn) = forma_core::render::render_size_clamp_warning(render_size) {
+                    eprintln!("{warn}");
                 }
             }
             if let Some(ref svg) = draw_path {
