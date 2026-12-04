@@ -138,6 +138,18 @@ fn compact_rejects_trailing_tokens_and_bad_enums() {
 }
 
 #[test]
+fn pipe_rejects_duplicate_loft_elevations() {
+    let e = pipe_err(
+        "p = loft([(0,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)]),(1,[(-1,-1),(1,-1),(1,1),(-1,1)])])",
+    );
+    assert!(
+        e.contains("distinct section elevations") && e.contains("z=1 is repeated"),
+        "{e}"
+    );
+    assert!(e.lines().count() == 1, "one-line message expected: {e}");
+}
+
+#[test]
 fn pipe_count_arguments_must_be_whole_and_non_negative() {
     for src in [
         "p = cyl(1,1,segs=-5)",
