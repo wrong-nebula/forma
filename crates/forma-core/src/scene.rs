@@ -673,6 +673,10 @@ impl Scene {
         self.snapshots.insert(name.to_string(), snap);
     }
 
+    pub fn has_checkpoint(&self, name: &str) -> bool {
+        self.snapshots.contains_key(name)
+    }
+
     pub fn rollback(&mut self, name: &str) -> Result<(), SceneError> {
         let snap = self.snapshots.get(name).cloned().ok_or_else(|| {
             let avail = if self.snapshots.is_empty() {

@@ -415,7 +415,8 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
         }
         "tx" => {
             let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("default");
+            let explicit_tag = args.get("tag").and_then(|v| v.as_str());
+            let tag = explicit_tag.unwrap_or("default");
             let res: Result<String, String> = match action {
                 "checkpoint" => {
                     scene.checkpoint(tag);
@@ -425,6 +426,10 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                         scene.revision()
                     ))
                 }
+                "rollback" if explicit_tag.is_none() && !scene.has_checkpoint(tag) => Err(
+                    "tx rollback needs a 'tag' (the checkpoint to restore); use action 'undo' to step back once"
+                        .into(),
+                ),
                 "rollback" => scene
                     .rollback(tag)
                     .map(|_| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
@@ -685,6 +690,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tx_rollback_without_tag_asks_for_tag() {
+        let mut scene = Scene::new();
+        handle_tool_call(&mut scene, "eval", &json!({ "code": "p = box(1,1,1)" }));
+        handle_tool_call(&mut scene, "tx", &json!({ "action": "checkpoint", "tag": "before" }));
+        let res = handle_tool_call(&mut scene, "tx", &json!({ "action": "rollback" }));
+        let (content, is_err) = tool_call_content(res);
+        let text = content[0]["text"].as_str().unwrap().to_string();
+        assert!(is_err);
+        assert!(text.contains("needs a 'tag'"), "{text}");
+        assert!(!text.contains("'default'"), "{text}");
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

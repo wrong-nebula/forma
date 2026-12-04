@@ -393,3 +393,16 @@ fn scene_revision_staleness_and_view_bytes_helpers() {
     }
     assert!(scene.render_preview_view_bytes(Some("a"), 128, "invalid_view").is_err());
 }
+
+#[test]
+fn has_checkpoint_reports_saved_tags_only() {
+    let mut scene = Scene::new();
+    assert!(!scene.has_checkpoint("default"));
+    scene.checkpoint("before");
+    assert!(scene.has_checkpoint("before"));
+    assert!(!scene.has_checkpoint("default"));
+    assert!(matches!(
+        scene.rollback("default"),
+        Err(SceneError::UnknownCheckpoint(..))
+    ));
+}
