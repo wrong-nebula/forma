@@ -5,7 +5,7 @@ use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
 use crate::export::export_mesh_with_unit;
 use crate::features::{extract_features, MeshFeatures};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
-use crate::invariants::MeshInvariants;
+use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::ops;
@@ -1397,10 +1397,14 @@ impl Scene {
                     let dv = cur.volume - old.volume;
                     let df = cur.faces as i64 - old.faces as i64;
                     if dv.abs() > 1e-4 || df != 0 {
-                        diff_parts.push(format!("{name}: vol {dv:+.3} -> {:.3} | F {df:+}", cur.volume));
+                        diff_parts.push(format!(
+                            "{name}: vol {:+} -> {} | F {df:+}",
+                            DisplayVolume(dv),
+                            DisplayVolume(cur.volume)
+                        ));
                     }
                 } else {
-                    diff_parts.push(format!("+{name} (vol={:.3})", cur.volume));
+                    diff_parts.push(format!("+{name} (vol={})", DisplayVolume(cur.volume)));
                 }
             }
             for old_name in prev_map.keys() {
