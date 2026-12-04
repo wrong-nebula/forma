@@ -580,3 +580,111 @@ fn issue_116_lattice_mast_crossing_box_and_tube_beams() {
         );
     }
 }
+
+#[test]
+fn issue_127_hollow_sphere_two_far_apart_cuts_stay_watertight() {
+    use forma_core::boolean::has_self_intersections;
+
+    let batched = r#"
+units("mm")
+v = sphere(150, segs=96) | cut(sphere(146, segs=96)) | cut(sphere(10.5, segs=16), at=[(27.019099381420435, -140.73012566119922, 37.0), (128.77727803391915, -64.51117005739926, 34.04)])
+"#;
+    let sequential = r#"
+units("mm")
+v = sphere(150, segs=96) | cut(sphere(146, segs=96))
+  | cut(sphere(10.5, segs=16), at=(27.019099381420435, -140.73012566119922, 37.0))
+  | cut(sphere(10.5, segs=16), at=(128.77727803391915, -64.51117005739926, 34.04))
+"#;
+    for (label, script) in [("batched", batched), ("sequential", sequential)] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, script)
+            .unwrap_or_else(|e| panic!("issue #127 ({label}) failed under strict: {e}"));
+        let m = s.get_part("v").expect("part v");
+        let inv = MeshInvariants::compute(m);
+        assert!(
+            inv.is_valid_solid()
+                && inv.non_manifold_edges == 0
+                && inv.boundary_edges == 0
+                && inv.genus == 1
+                && !has_self_intersections(m),
+            "issue #127 ({label}) invalid: {inv:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_129_bevel_outer_rim_on_holed_and_stepped_discs() {
+    use forma_core::boolean::has_self_intersections;
+
+    let script = r#"
+units("mm")
+plain = cyl(32, 4, segs=96) | bevel(outer_rim, 0.8)
+holed_outer = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(15, 0, 0)]) | bevel(outer_rim, 0.8)
+holed_top = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(15, 0, 0)]) | bevel(top_rim, 0.8)
+holed_bot = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(15, 0, 0)]) | bevel(bottom_rim, 0.8)
+holed_smooth = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(15, 0, 0)]) | bevel(outer_rim, 0.8, segs=3)
+holed_sharp = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(15, 0, 0)]) | bevel(sharp, 0.8)
+holed_diag = cyl(32, 4, segs=96) | cut(cyl(6, 8, segs=32), at=[(7.5, 13, 0)]) | bevel(outer_rim, 0.8)
+stepped = cyl(32, 4, segs=96) | add(cyl(8, 36, segs=48, z0=1)) | bevel(outer_rim, 0.8)
+"#;
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, script).expect("issue #129 bevel cases must pass strict");
+
+    for name in [
+        "plain",
+        "holed_outer",
+        "holed_top",
+        "holed_bot",
+        "holed_smooth",
+        "holed_sharp",
+        "holed_diag",
+        "stepped",
+    ] {
+        let m = s.get_part(name).unwrap_or_else(|e| panic!("missing part {name}: {e}"));
+        let inv = MeshInvariants::compute(m);
+        assert!(
+            inv.is_valid_solid() && !has_self_intersections(m),
+            "issue #129 part '{name}' invalid: {inv:?}"
+        );
+    }
+
+    // Cut-then-bevel(outer_rim) must match bevel-first cut-second volume accurately.
+    let v_plain = MeshInvariants::compute(s.get_part("plain").unwrap()).volume;
+    let v_holed = MeshInvariants::compute(s.get_part("holed_outer").unwrap()).volume;
+    let hole_vol = 0.5 * 32.0 * 36.0 * (2.0 * std::f64::consts::PI / 32.0).sin() * 4.0;
+    assert!(
+        ((v_plain - hole_vol) - v_holed).abs() < 0.1,
+        "holed_outer vol={v_holed:.3} should match plain-hole={:.3}",
+        v_plain - hole_vol
+    );
+}
+
+#[test]
+fn issue_130_remesh_sphere_nurbs_tube_union_watertight_across_voxel_sizes() {
+    use forma_core::boolean::has_self_intersections;
+
+    for vs in [0.006, 0.008, 0.01, 0.015] {
+        let script = format!(
+            r#"
+_body = sphere(0.22) | scale(1.0, 0.85, 1.12) | move(0, 0, 0.25)
+_tail = tube(nurbs([(0.0, 0.16, 0.12), (0.03, 0.27, 0.08), (0.06, 0.38, 0.11), (0.07, 0.45, 0.20)], segs=24), r=0.025, segs=16)
+remeshed = _body | add(_tail) | remesh(voxel_size={vs})
+"#
+        );
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        eval_script(&mut s, Dialect::Pipe, &script)
+            .unwrap_or_else(|e| panic!("issue #130 voxel_size={vs} failed under strict: {e}"));
+        let m = s.get_part("remeshed").expect("part remeshed");
+        let inv = MeshInvariants::compute(m);
+        assert!(
+            inv.is_valid_solid()
+                && inv.non_manifold_edges == 0
+                && inv.boundary_edges == 0
+                && !has_self_intersections(m),
+            "issue #130 voxel_size={vs} invalid: {inv:?}"
+        );
+    }
+}

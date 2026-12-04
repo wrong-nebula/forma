@@ -1959,6 +1959,42 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         if bverts.is_empty() {
             return;
         }
+        // Build sorted list of saturated undirected edges (`count >= 2`) so we never split an
+        // edge at an acute-fan vertex whose sub-edges or interior spokes are already manifold
+        // (while still allowing legitimate splits that close/cancel `count == 1` boundary slivers).
+        let mut all_undir: Vec<u64> = Vec::with_capacity(mesh.faces.len() * 3);
+        for f in &mesh.faces {
+            let n = f.verts.len();
+            for i in 0..n {
+                let u = f.verts[i];
+                let v = f.verts[(i + 1) % n];
+                if u != v {
+                    let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                    all_undir.push((lo << 32) | hi);
+                }
+            }
+        }
+        all_undir.sort_unstable();
+        let mut sat_edges: Vec<u64> = Vec::with_capacity(all_undir.len() / 2);
+        {
+            let mut idx = 0;
+            while idx < all_undir.len() {
+                let ek = all_undir[idx];
+                let mut end = idx + 1;
+                while end < all_undir.len() && all_undir[end] == ek {
+                    end += 1;
+                }
+                if end - idx >= 2 {
+                    sat_edges.push(ek);
+                }
+                idx = end;
+            }
+        }
+        let is_sat = |u: usize, v: usize| -> bool {
+            let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+            sat_edges.binary_search(&((lo << 32) | hi)).is_ok()
+        };
+        let mut pass_new_dir: HashSet<u64> = HashSet::new();
         let bvh_all = if bverts.len() > 16 {
             Some(PointBvh::build(&mesh.verts, &bverts))
         } else {
@@ -2103,8 +2139,16 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                 // very long edge (large part, small cutter) still accepts seam vertices near its ends.
                 let t_eps = (1e-5_f64).min(1e-5 / ab_len_sq.sqrt());
                 let mut hits: SmallVec<[(f64, usize); 4]> = SmallVec::new();
+                let a_id = tri[ei];
+                let b_id = tri[(ei + 1) % 3];
+                let c_id = tri[(ei + 2) % 3];
                 for &bv in verts_slice {
                     if bv == tri[0] || bv == tri[1] || bv == tri[2] {
+                        continue;
+                    }
+                    // Never split `[a, b, c]` at `bv` if interior diagonal `(bv, c)` is already
+                    // saturated (`count >= 2`): emitting two more faces on `(bv, c)` guarantees NM.
+                    if is_sat(bv, c_id) {
                         continue;
                     }
                     let q = mesh.verts[bv];
@@ -2134,19 +2178,50 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                             filtered.push((t, bv));
                         }
                     }
-                    // Orientation guard: reject any split that would invert or collapse a sub-triangle!
+                    // Strip leading/trailing hits that would collide with an already-saturated
+                    // (`count >= 2`) edge (classic acute-fan false positive on curved seams).
+                    while let Some(&(_, first_bv)) = filtered.first() {
+                        let dk = ((a_id as u64) << 32) | (first_bv as u64);
+                        if is_sat(a_id, first_bv) || pass_new_dir.contains(&dk) {
+                            filtered.remove(0);
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(&(_, last_bv)) = filtered.last() {
+                        let dk = ((last_bv as u64) << 32) | (b_id as u64);
+                        if is_sat(last_bv, b_id) || pass_new_dir.contains(&dk) {
+                            filtered.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    // Topology + orientation guard: reject any split whose sub-edges collide with
+                    // a saturated edge or invert/collapse a sub-triangle.
                     if !filtered.is_empty() {
                         let mut valid_orient = true;
+                        let mut prev_id = a_id;
                         let mut prev_pt = a;
                         for &(_, bv) in &filtered {
+                            let dk = ((prev_id as u64) << 32) | (bv as u64);
+                            if is_sat(prev_id, bv) || pass_new_dir.contains(&dk) {
+                                valid_orient = false;
+                                break;
+                            }
                             let cur_pt = mesh.verts[bv];
                             if (cur_pt - prev_pt).cross(c_pt - prev_pt).dot(n_orig) <= min_dot {
                                 valid_orient = false;
                                 break;
                             }
+                            prev_id = bv;
                             prev_pt = cur_pt;
                         }
-                        if valid_orient && (b - prev_pt).cross(c_pt - prev_pt).dot(n_orig) <= min_dot {
+                        let last_dk = ((prev_id as u64) << 32) | (b_id as u64);
+                        if valid_orient
+                            && (is_sat(prev_id, b_id)
+                                || pass_new_dir.contains(&last_dk)
+                                || (b - prev_pt).cross(c_pt - prev_pt).dot(n_orig) <= min_dot)
+                        {
                             valid_orient = false;
                         }
                         if valid_orient {
@@ -2166,12 +2241,14 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     let c = tri[(ei + 2) % 3];
                     let mut prev = a;
                     for &(_, bv) in &hits {
+                        pass_new_dir.insert(((prev as u64) << 32) | (bv as u64));
                         let mut nf = f.clone();
                         nf.verts = SmallVec::from_slice(&[prev, bv, c]);
                         new_faces.push(nf);
                         next_is_new.push(true);
                         prev = bv;
                     }
+                    pass_new_dir.insert(((prev as u64) << 32) | (b as u64));
                     let mut last_f = f;
                     last_f.verts = SmallVec::from_slice(&[prev, b, c]);
                     new_faces.push(last_f);

@@ -3,7 +3,11 @@
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
 use crate::boolean::{boolean_op, BoolOp};
-use crate::curves::{make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect};
+use crate::curves::{
+    make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect,
+    triangulate_polygon_with_holes_2d,
+};
+use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, Face, PolyMesh};
 use crate::primitives::make_extrude_2d;
@@ -1035,10 +1039,12 @@ fn try_bevel_z_rims(
         .filter(|&fi| mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < z_tol)
         .collect();
     if top_faces.len() != 1 || bot_faces.len() != 1 {
-        return None;
+        return try_bevel_z_rims_footprint(mesh, width, segments, do_top, do_bot, op_id);
     }
 
-    let existing = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0], z_tol)?;
+    let Some(existing) = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0], z_tol) else {
+        return try_bevel_z_rims_footprint(mesh, width, segments, do_top, do_bot, op_id);
+    };
     let n = existing[0].0.len();
     let k = existing.len();
 
@@ -1178,7 +1184,236 @@ fn try_bevel_z_rims(
     Some((m, clamped_w))
 }
 
-/// General polyhedral chamfer for arbitrary selected edges via per-face corner shrinking.
+/// Minimum 2D Euclidean distance between two closed polygons `a` and `b`.
+fn min_poly_clearance_2d(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let point_seg_dist = |p: (f64, f64), s0: (f64, f64), s1: (f64, f64)| -> f64 {
+        let dx = s1.0 - s0.0;
+        let dy = s1.1 - s0.1;
+        let l2 = dx * dx + dy * dy;
+        if l2 < 1e-18 {
+            return (p.0 - s0.0).hypot(p.1 - s0.1);
+        }
+        let t = (((p.0 - s0.0) * dx + (p.1 - s0.1) * dy) / l2).clamp(0.0, 1.0);
+        (p.0 - (s0.0 + dx * t)).hypot(p.1 - (s0.1 + dy * t))
+    };
+    let mut best = f64::INFINITY;
+    for &p in a {
+        for j in 0..b.len() {
+            best = best.min(point_seg_dist(p, b[j], b[(j + 1) % b.len()]));
+        }
+    }
+    for &p in b {
+        for j in 0..a.len() {
+            best = best.min(point_seg_dist(p, a[j], a[(j + 1) % a.len()]));
+        }
+    }
+    best
+}
+
+/// Exact top and/or bottom outer-rim bevel on an axis-aligned Z-prism with triangulated caps
+/// and/or inner through-holes (e.g. a holed disc or plate after `cut()`).
+fn try_bevel_z_rims_footprint(
+    mesh: &PolyMesh,
+    width: f64,
+    segments: usize,
+    do_top: bool,
+    do_bot: bool,
+    op_id: u32,
+) -> Option<(PolyMesh, Option<f64>)> {
+    let ZPrismFootprint {
+        z0,
+        z1,
+        outer,
+        holes,
+    } = extract_z_prism_footprint(mesh)?;
+    let h = z1 - z0;
+    if h < 1e-9 || outer.len() < 3 {
+        return None;
+    }
+
+    let z_max = if do_top && do_bot { h * 0.45 } else { h * 0.9 };
+    let mut xy_max = max_safe_poly_inset(&outer);
+    for hole in &holes {
+        let clr = min_poly_clearance_2d(&outer, hole);
+        if clr.is_finite() {
+            xy_max = xy_max.min(clr * 0.85);
+        }
+    }
+    let mut w = width.min(z_max).min(xy_max);
+    if w <= 1e-7 {
+        return None;
+    }
+
+    // Ensure the inset outer loop stays simple and strictly encloses every through-hole.
+    let mut inset_ok = false;
+    for _ in 0..6 {
+        let inset_outer = inset_ccw_poly(&outer, w);
+        if !poly_has_self_intersection_2d(&inset_outer)
+            && holes.iter().all(|hole| loops_disjoint_and_contained(&inset_outer, hole))
+        {
+            inset_ok = true;
+            break;
+        }
+        w *= 0.5;
+        if w <= 1e-7 {
+            break;
+        }
+    }
+    if !inset_ok {
+        return None;
+    }
+
+    let clamped_w = if w < width - 1e-9 { Some(w) } else { None };
+    let xy_tol = (1e-5 * mesh.aabb().size().x.max(mesh.aabb().size().y)).max(1e-9);
+    let is_same_xy = |a: &[(f64, f64)], b: &[(f64, f64)]| -> bool {
+        a.iter()
+            .zip(b.iter())
+            .all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+    };
+
+    let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+    if do_bot {
+        for s in 0..=segments {
+            let t = (s as f64) / (segments as f64);
+            let (ins, dz) = if segments == 1 {
+                (w * (1.0 - t), w * t)
+            } else {
+                let a = t * PI * 0.5;
+                (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
+            };
+            final_rings.push((inset_ccw_poly(&outer, ins), z0 + dz, "bevel"));
+        }
+    } else {
+        final_rings.push((outer.clone(), z0, "side"));
+    }
+
+    if do_top {
+        for s in 0..=segments {
+            let t = (s as f64) / (segments as f64);
+            let (ins, dz) = if segments == 1 {
+                (w * t, w * (1.0 - t))
+            } else {
+                let a = t * PI * 0.5;
+                (w * (1.0 - a.cos()), w * (1.0 - a.sin()))
+            };
+            let tag = if s == 0 { "side" } else { "bevel" };
+            final_rings.push((inset_ccw_poly(&outer, ins), z1 - dz, tag));
+        }
+    } else {
+        final_rings.push((outer.clone(), z1, "side"));
+    }
+
+    let mut clean_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::with_capacity(final_rings.len());
+    for r in final_rings {
+        if let Some(prev) = clean_rings.last() {
+            if (prev.1 - r.1).abs() < 1e-7 && is_same_xy(&prev.0, &r.0) {
+                continue;
+            }
+        }
+        clean_rings.push(r);
+    }
+    if clean_rings.len() < 2 {
+        return None;
+    }
+
+    let mut m = PolyMesh::new();
+    m.materials = mesh.materials.clone();
+    m.smooth_angle_deg = mesh.smooth_angle_deg;
+    m.weighted_normals = mesh.weighted_normals;
+    let uniform_mat = if mesh.materials.len() == 1 { Some(0u16) } else { None };
+    let n = outer.len();
+
+    let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
+    for (p2, z, _) in &clean_rings {
+        let mut ring = Vec::with_capacity(n);
+        for &(x, y) in p2 {
+            ring.push(m.add_vert(Vec3::new(x, y, *z)));
+        }
+        rings.push(ring);
+    }
+
+    // Outer side & bevel quad strips
+    for i in 0..(rings.len() - 1) {
+        let tag = clean_rings[i + 1].2;
+        for j in 0..n {
+            let nj = (j + 1) % n;
+            m.add_face(
+                smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
+                op_id,
+                Some(tag),
+            );
+        }
+    }
+
+    // Inner through-hole vertical walls
+    let mut bot_holes: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::with_capacity(holes.len());
+    let mut top_holes: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::with_capacity(holes.len());
+    for hole in &holes {
+        let hn = hole.len();
+        let mut h_bot = Vec::with_capacity(hn);
+        let mut h_top = Vec::with_capacity(hn);
+        for &(x, y) in hole {
+            h_bot.push(m.add_vert(Vec3::new(x, y, z0)));
+        }
+        for &(x, y) in hole {
+            h_top.push(m.add_vert(Vec3::new(x, y, z1)));
+        }
+        for j in 0..hn {
+            let nj = (j + 1) % hn;
+            m.add_face(
+                smallvec![h_bot[j], h_bot[nj], h_top[nj], h_top[j]],
+                op_id,
+                Some("side"),
+            );
+        }
+        bot_holes.push((hole.clone(), h_bot));
+        top_holes.push((hole.clone(), h_top));
+    }
+
+    // Bottom & top caps (supporting both solid and holed footprints cleanly)
+    if holes.is_empty() {
+        let bot_rev: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
+        m.add_face(bot_rev, op_id, Some("bottom"));
+        let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+        m.add_face(top_f, op_id, Some("top"));
+    } else {
+        let bot_tris = triangulate_polygon_with_holes_2d(&clean_rings[0].0, &rings[0], &bot_holes);
+        let top_tris = triangulate_polygon_with_holes_2d(
+            &clean_rings.last().unwrap().0,
+            rings.last().unwrap(),
+            &top_holes,
+        );
+        if bot_tris.is_empty() || top_tris.is_empty() {
+            return None;
+        }
+        for [a, b, c] in bot_tris {
+            m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+        }
+        for [a, b, c] in top_tris {
+            m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        }
+    }
+
+    if let Some(mid) = uniform_mat {
+        for f in &mut m.faces {
+            f.mat_id = mid;
+        }
+    }
+    m.ensure_outward_winding();
+    let inv = MeshInvariants::compute(&m);
+    if !inv.is_valid_solid() {
+        return None;
+    }
+    Some((m, clamped_w))
+}
+
+/// Sector-based general polyhedral chamfer for arbitrary selected edges.
+///
+/// Around each vertex touched by `>= 2` selected edges, the cyclic fan of incident faces is
+/// partitioned into contiguous sectors separated by selected edges. Faces sharing an *unselected*
+/// edge stay welded on the same offset vertex (so triangulated flat caps never crack or self-intersect),
+/// while each selected edge receives a clean bevel strip and `>= 3`-selected-edge corners receive
+/// a topologically ordered corner polygon.
 fn bevel_general_polyhedron(
     mesh: &PolyMesh,
     selected_edges: &[(usize, usize)],
@@ -1190,94 +1425,332 @@ fn bevel_general_polyhedron(
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
-    let mut face_corner_map: HashMap<(usize, usize), usize> = HashMap::new(); // (fi, orig_v) -> new_v
 
-    // Shrink corners of faces adjacent to selected edges
     let mut affected_verts: HashSet<usize> = HashSet::new();
     for &(u, v) in &sel_set {
         affected_verts.insert(u);
         affected_verts.insert(v);
     }
 
-    let mut unaffected_map: HashMap<usize, usize> = HashMap::new();
-    for (vi, &p) in mesh.verts.iter().enumerate() {
-        if !affected_verts.contains(&vi) {
-            unaffected_map.insert(vi, out.add_vert(p));
-        }
-    }
+    let face_normals: Vec<Vec3> = (0..mesh.faces.len())
+        .map(|fi| mesh.face_normal(fi))
+        .collect();
 
-    let mut min_clamped_w: Option<f64> = None;
-
+    // Build per-vertex incident face records: (fi, prev_v, next_v)
+    let mut v_inc: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); mesh.verts.len()];
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let c = mesh.face_centroid(fi);
         let n = f.verts.len();
-        let mut new_fv: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
         for i in 0..n {
             let v = f.verts[i];
-            if !affected_verts.contains(&v) {
-                new_fv.push(unaffected_map[&v]);
-                continue;
-            }
             let prev = f.verts[(i + n - 1) % n];
             let next = f.verts[(i + 1) % n];
-            let e_prev_sel = sel_set.contains(&edge_key(prev, v));
-            let e_next_sel = sel_set.contains(&edge_key(v, next));
-            let p = mesh.verts[v];
-            let np = if e_prev_sel || e_next_sel {
-                let d_prev = (mesh.verts[prev] - p).normalized();
-                let d_next = (mesh.verts[next] - p).normalized();
-                let l_prev = (mesh.verts[prev] - p).len();
-                let l_next = (mesh.verts[next] - p).len();
-                let mut shift = Vec3::ZERO;
-                if e_prev_sel {
-                    let eff = width.min(l_prev * 0.35);
-                    if eff < width - 1e-9 {
-                        min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
-                    }
-                    shift = shift + d_prev * eff;
-                }
-                if e_next_sel {
-                    let eff = width.min(l_next * 0.35);
-                    if eff < width - 1e-9 {
-                        min_clamped_w = Some(min_clamped_w.map_or(eff, |m| m.min(eff)));
-                    }
-                    shift = shift + d_next * eff;
-                }
-                if shift.len_sq() < 1e-12 {
-                    p.lerp(c, 0.1)
-                } else {
-                    p + shift
-                }
-            } else {
-                let dist = (p - c).len().max(1e-6);
-                let max_eff = dist * 0.35;
-                if max_eff < width - 1e-9 {
-                    min_clamped_w = Some(min_clamped_w.map_or(max_eff, |m| m.min(max_eff)));
-                }
-                p.lerp(c, (width / dist).min(0.35))
-            };
-            let nvi = out.add_vert(np);
-            face_corner_map.insert((fi, v), nvi);
-            new_fv.push(nvi);
+            v_inc[v].push((fi, prev, next));
         }
-        let out_fi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
-        out.faces[out_fi].mat_id = f.mat_id;
     }
 
-    // Bridge bevel quads across every edge touching affected vertices (sorted for deterministic output)
-    let adj = mesh.build_adjacency();
-    let mut sorted_edges: Vec<_> = adj.edge_faces.iter().collect();
-    sorted_edges.sort_unstable_by_key(|(&k, _)| k);
-    for (&(u, v), inc_faces) in sorted_edges {
-        if inc_faces.len() != 2 {
+    // Track output vertex index for every (fi, orig_v), plus tentative displacement from orig_v
+    // so we can perform a global triangle-flip safety clamp before finalizing coordinates.
+    let mut face_corner_map: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut out_orig_pos: Vec<Vec3> = Vec::new();
+    let mut out_disp: Vec<Vec3> = Vec::new();
+    let mut corner_polys: Vec<SmallVec<[usize; 4]>> = Vec::new();
+    let mut min_clamped_w: Option<f64> = None;
+
+    let mut add_out_vert = |orig: Vec3, disp: Vec3| -> usize {
+        let idx = out.add_vert(orig + disp);
+        out_orig_pos.push(orig);
+        out_disp.push(disp);
+        idx
+    };
+
+    for vi in 0..mesh.verts.len() {
+        let p = mesh.verts[vi];
+        if !affected_verts.contains(&vi) {
+            let nvi = add_out_vert(p, Vec3::ZERO);
+            for &(fi, _, _) in &v_inc[vi] {
+                face_corner_map.insert((fi, vi), nvi);
+            }
             continue;
         }
-        if !affected_verts.contains(&u) && !affected_verts.contains(&v) {
+
+        let inc = &v_inc[vi];
+        if inc.is_empty() {
+            continue;
+        }
+
+        // Walk the cyclic face fan around `vi` using half-edge pairing (next_v of F_k == prev_v of F_{k+1}).
+        let mut by_prev: HashMap<usize, (usize, usize)> = HashMap::with_capacity(inc.len());
+        let mut fan_valid = true;
+        for &(fi, prev_v, next_v) in inc {
+            if by_prev.insert(prev_v, (fi, next_v)).is_some() {
+                fan_valid = false;
+                break;
+            }
+        }
+
+        let mut fan: Vec<(usize, usize, usize)> = Vec::with_capacity(inc.len()); // (fi, prev_v, next_v)
+        if fan_valid {
+            // Deterministic start face: smallest face index incident to `vi`
+            let &(start_fi, start_prev, start_next) = inc.iter().min_by_key(|x| x.0).unwrap();
+            let mut cur_fi = start_fi;
+            let mut cur_prev = start_prev;
+            let mut cur_next = start_next;
+            for _ in 0..inc.len() {
+                fan.push((cur_fi, cur_prev, cur_next));
+                if let Some(&(nfi, nnext)) = by_prev.get(&cur_next) {
+                    cur_prev = cur_next;
+                    cur_fi = nfi;
+                    cur_next = nnext;
+                } else {
+                    fan_valid = false;
+                    break;
+                }
+            }
+            if cur_fi != start_fi || fan.len() != inc.len() {
+                fan_valid = false;
+            }
+        }
+
+        if !fan_valid {
+            let nvi = add_out_vert(p, Vec3::ZERO);
+            for &(fi, _, _) in inc {
+                face_corner_map.insert((fi, vi), nvi);
+            }
+            continue;
+        }
+
+        let d = fan.len();
+        let sel_pos: Vec<usize> = (0..d)
+            .filter(|&k| sel_set.contains(&edge_key(vi, fan[k].2)))
+            .collect();
+
+        if sel_pos.len() < 2 {
+            // Terminal endpoint of a selected edge chain: keep welded so bevel tapers cleanly.
+            let nvi = add_out_vert(p, Vec3::ZERO);
+            for &(fi, _, _) in &fan {
+                face_corner_map.insert((fi, vi), nvi);
+            }
+            continue;
+        }
+
+        let m = sel_pos.len();
+        let mut sector_verts: Vec<usize> = Vec::with_capacity(m);
+        for s in 0..m {
+            let start_k = (sel_pos[s] + 1) % d;
+            let end_k = sel_pos[(s + 1) % m];
+            let mut sec_indices: Vec<usize> = Vec::new();
+            let mut k = start_k;
+            loop {
+                sec_indices.push(k);
+                if k == end_k {
+                    break;
+                }
+                k = (k + 1) % d;
+            }
+
+            let first_rec = fan[sec_indices[0]];
+            let last_rec = fan[*sec_indices.last().unwrap()];
+            let w_in = first_rec.1; // selected spoke entering first face
+            let w_out = last_rec.2; // selected spoke leaving last face
+            let v_in = mesh.verts[w_in] - p;
+            let v_out = mesh.verts[w_out] - p;
+            let l_in = v_in.len().max(1e-12);
+            let l_out = v_out.len().max(1e-12);
+            let u_in = v_in / l_in;
+            let u_out = v_out / l_out;
+
+            let n_first = face_normals[first_rec.0];
+            let n_last = face_normals[last_rec.0];
+            let all_coplanar = sec_indices
+                .iter()
+                .all(|&idx| face_normals[fan[idx].0].dot(n_first) > 0.995);
+
+            let dir_scale = if all_coplanar {
+                let mut n_avg = Vec3::ZERO;
+                for &idx in &sec_indices {
+                    n_avg = n_avg + face_normals[fan[idx].0];
+                }
+                let n_s = if n_avg.len_sq() > 1e-12 {
+                    n_avg.normalized()
+                } else {
+                    n_first
+                };
+                let m_in = u_in.cross(n_s).normalized();
+                let m_out = n_s.cross(u_out).normalized();
+                let denom = 1.0 + m_in.dot(m_out);
+                if denom > 0.15 {
+                    let miter = (m_in + m_out) / denom;
+                    let ml = miter.len();
+                    if ml > 2.5 {
+                        miter * (2.5 / ml)
+                    } else {
+                        miter
+                    }
+                } else {
+                    let avg = m_in + m_out;
+                    if avg.len_sq() > 1e-12 {
+                        avg.normalized()
+                    } else {
+                        (u_in + u_out).normalized()
+                    }
+                }
+            } else {
+                // Non-coplanar sector (e.g. cylinder/box side wall): slide along plane-plane crease line
+                let m_in = u_in.cross(n_first).normalized();
+                let m_out = n_last.cross(u_out).normalized();
+                let m_avg = m_in + m_out;
+                let mut crease = n_first.cross(n_last);
+                if crease.len_sq() > 1e-10 {
+                    crease = crease.normalized();
+                    if crease.dot(m_avg) < 0.0 {
+                        crease = -crease;
+                    }
+                    let sin_in = crease.cross(u_in).len();
+                    let sin_out = crease.cross(u_out).len();
+                    let avg_sin = (0.5 * (sin_in + sin_out)).max(0.4);
+                    let scale = (1.0 / avg_sin).min(2.5);
+                    crease * scale
+                } else if m_avg.len_sq() > 1e-12 {
+                    m_avg.normalized()
+                } else {
+                    Vec3::ZERO
+                }
+            };
+
+            // Clamp effective width so displacement never crosses adjacent edges in this sector
+            let mut max_w = width;
+            // Bounding selected edges (only when moving toward them, e.g. 3-edge corners)
+            let p_in = dir_scale.dot(u_in);
+            if p_in > 1e-6 {
+                max_w = max_w.min(0.45 * l_in / p_in);
+            }
+            let p_out = dir_scale.dot(u_out);
+            if p_out > 1e-6 {
+                max_w = max_w.min(0.45 * l_out / p_out);
+            }
+            // Interior unselected spoke edges of the sector
+            for &idx in &sec_indices[..sec_indices.len().saturating_sub(1)] {
+                let wk = fan[idx].2;
+                let vk = mesh.verts[wk] - p;
+                let lk = vk.len();
+                if lk > 1e-12 {
+                    let uk = vk / lk;
+                    let pk = dir_scale.dot(uk);
+                    if pk > 1e-6 {
+                        let frac = if affected_verts.contains(&wk) { 0.45 } else { 0.85 };
+                        max_w = max_w.min(frac * lk / pk);
+                    }
+                }
+            }
+            if max_w < width - 1e-9 {
+                min_clamped_w = Some(min_clamped_w.map_or(max_w, |cur| cur.min(max_w)));
+            }
+
+            let nvi = add_out_vert(p, dir_scale * max_w);
+            sector_verts.push(nvi);
+            for &idx in &sec_indices {
+                face_corner_map.insert((fan[idx].0, vi), nvi);
+            }
+        }
+
+        if m >= 3 {
+            // Reverse fan sector order so every corner polygon edge opposes its incident bevel quad.
+            let poly: SmallVec<[usize; 4]> = sector_verts.into_iter().rev().collect();
+            corner_polys.push(poly);
+        }
+    }
+
+    // Global face-orientation safety guard: ensure no original mesh triangle flips or collapses
+    // (e.g. a narrow boolean triangulation sliver on a flat cap next to a hole).
+    let mut global_scale = 1.0f64;
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n_orig = face_normals[fi];
+        if n_orig.len_sq() < 1e-12 {
+            continue;
+        }
+        let mapped: Vec<usize> = f
+            .verts
+            .iter()
+            .filter_map(|&vi| face_corner_map.get(&(fi, vi)).copied())
+            .collect();
+        if mapped.len() != f.verts.len() {
+            continue;
+        }
+        // Check each triangulated sub-triangle of the face
+        for [ia, ib, ic] in mesh.triangulate_face(fi) {
+            let Some(&ma) = face_corner_map.get(&(fi, ia)) else { continue };
+            let Some(&mb) = face_corner_map.get(&(fi, ib)) else { continue };
+            let Some(&mc) = face_corner_map.get(&(fi, ic)) else { continue };
+            if out_disp[ma].len_sq() < 1e-24
+                && out_disp[mb].len_sq() < 1e-24
+                && out_disp[mc].len_sq() < 1e-24
+            {
+                continue;
+            }
+            let orig_2a = (mesh.verts[ib] - mesh.verts[ia])
+                .cross(mesh.verts[ic] - mesh.verts[ia])
+                .dot(n_orig);
+            if orig_2a <= 1e-12 {
+                continue;
+            }
+            let eval_2a = |t: f64| -> f64 {
+                let pa = out_orig_pos[ma] + out_disp[ma] * t;
+                let pb = out_orig_pos[mb] + out_disp[mb] * t;
+                let pc = out_orig_pos[mc] + out_disp[mc] * t;
+                (pb - pa).cross(pc - pa).dot(n_orig)
+            };
+            let min_2a = 0.05 * orig_2a;
+            if eval_2a(global_scale) < min_2a {
+                let mut lo = 0.0f64;
+                let mut hi = global_scale;
+                for _ in 0..16 {
+                    let mid = 0.5 * (lo + hi);
+                    if eval_2a(mid) >= min_2a {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                global_scale = lo;
+            }
+        }
+    }
+
+    if global_scale < 1.0 - 1e-6 {
+        let clamped = width * global_scale;
+        min_clamped_w = Some(min_clamped_w.map_or(clamped, |cur| cur.min(clamped)));
+        for vi in 0..out.verts.len() {
+            out.verts[vi] = out_orig_pos[vi] + out_disp[vi] * global_scale;
+        }
+    }
+
+    // 1. Emit original faces with their sector-mapped vertices
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let mut new_fv: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len());
+        for &v in &f.verts {
+            if let Some(&nvi) = face_corner_map.get(&(fi, v)) {
+                new_fv.push(nvi);
+            }
+        }
+        if new_fv.len() >= 3 {
+            let out_fi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
+            out.faces[out_fi].mat_id = f.mat_id;
+        }
+    }
+
+    // 2. Emit bevel strips ONLY across selected edges (deterministic sorted order)
+    let adj = mesh.build_adjacency();
+    let mut sorted_sel: Vec<(usize, usize)> = sel_set.iter().copied().collect();
+    sorted_sel.sort_unstable();
+    for (u, v) in sorted_sel {
+        let Some(inc_faces) = adj.edge_faces.get(&(u, v)) else {
+            continue;
+        };
+        if inc_faces.len() != 2 {
             continue;
         }
         let f0 = inc_faces[0];
         let f1 = inc_faces[1];
-        // Determine orientation of (u, v) in f0
         let fv0 = &mesh.faces[f0].verts;
         let mut forward = false;
         for i in 0..fv0.len() {
@@ -1287,10 +1760,10 @@ fn bevel_general_polyhedron(
             }
         }
         let (a, b) = if forward { (u, v) } else { (v, u) };
-        let a0 = face_corner_map.get(&(f0, a)).copied().or_else(|| unaffected_map.get(&a).copied());
-        let b0 = face_corner_map.get(&(f0, b)).copied().or_else(|| unaffected_map.get(&b).copied());
-        let b1 = face_corner_map.get(&(f1, b)).copied().or_else(|| unaffected_map.get(&b).copied());
-        let a1 = face_corner_map.get(&(f1, a)).copied().or_else(|| unaffected_map.get(&a).copied());
+        let a0 = face_corner_map.get(&(f0, a)).copied();
+        let b0 = face_corner_map.get(&(f0, b)).copied();
+        let b1 = face_corner_map.get(&(f1, b)).copied();
+        let a1 = face_corner_map.get(&(f1, a)).copied();
         if let (Some(a0), Some(b0), Some(b1), Some(a1)) = (a0, b0, b1, a1) {
             let mut quad: SmallVec<[usize; 4]> = SmallVec::new();
             for x in [a0, a1, b1, b0] {
@@ -1307,48 +1780,15 @@ fn bevel_general_polyhedron(
         }
     }
 
-    // Fill vertex corner patches for every affected vertex (BTreeMap for deterministic order)
-    let mut v_to_faces: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        for &vi in &f.verts {
-            if affected_verts.contains(&vi) {
-                v_to_faces.entry(vi).or_default().push(fi);
-            }
-        }
-    }
-    for (v, inc) in v_to_faces {
-        if inc.len() < 3 {
-            continue;
-        }
-        // Order incident corners angularly around average vertex normal
-        let mut vn = Vec3::ZERO;
-        for &fi in &inc {
-            vn = vn + mesh.face_normal(fi);
-        }
-        let vn = vn.normalized();
-        let u_ax = if vn.x.abs() < 0.9 {
-            vn.cross(Vec3::X).normalized()
-        } else {
-            vn.cross(Vec3::Y).normalized()
-        };
-        let v_ax = vn.cross(u_ax).normalized();
-        let center = mesh.verts[v];
-        let mut corners: Vec<(f64, usize)> = inc
-            .iter()
-            .filter_map(|&fi| {
-                let nvi = face_corner_map.get(&(fi, v)).copied()?;
-                let d = out.verts[nvi] - center;
-                Some((d.dot(v_ax).atan2(d.dot(u_ax)), nvi))
-            })
-            .collect();
-        corners.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let poly: SmallVec<[usize; 4]> = corners.into_iter().map(|(_, vi)| vi).collect();
+    // 3. Emit vertex corner polygons at >= 3-selected-edge junctions
+    for poly in corner_polys {
         if poly.len() >= 3 {
             out.add_face(poly, op_id, Some("bevel_corner"));
         }
     }
 
-    out.weld_and_clean(1e-6);
+    let weld_eps = (mesh.aabb().size().len() * 1e-8).clamp(1e-12, 1e-7);
+    out.weld_and_clean(weld_eps);
     out.ensure_outward_winding();
     Ok((out, min_clamped_w))
 }
