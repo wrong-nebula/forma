@@ -640,3 +640,24 @@ fn test_heatmap_orient_3mf_deflate_and_step_e2e() {
     assert!(step_str.contains("MANIFOLD_SOLID_BREP"));
     assert!(step_str.trim_end().ends_with("END-ISO-10303-21;"));
 }
+
+#[test]
+fn print_glb_exports_millimeter_geometry_in_meters() {
+    let printer = get_printer("bambu_p1s").unwrap();
+    let material = default_material_for_printer(printer);
+    let mesh = make_box(40.0, 20.0, 10.0, 1);
+    let stl = export_mesh_bytes(&mesh, "stl").unwrap();
+    let inputs = [
+        load_mesh_bytes(&stl, "stl", "box").unwrap(),
+        load_forma_script("a = box(40,20,10)", "one part").unwrap(),
+        load_forma_script("a = box(20,20,10)\nb = box(20,20,10) | move(20,0,0)", "two parts").unwrap(),
+    ];
+    for input in inputs {
+        let glb = input.export_to_format_bytes("glb", printer, material, &Export3mfOptions::default()).unwrap();
+        let imported = forma_core::import::read_glb_bytes(&glb).unwrap();
+        let size = imported.aabb().size();
+        assert!((size.x - 0.04).abs() < 1e-7, "{size:?}");
+        assert!((size.y - 0.02).abs() < 1e-7);
+        assert!((size.z - 0.01).abs() < 1e-7);
+    }
+}

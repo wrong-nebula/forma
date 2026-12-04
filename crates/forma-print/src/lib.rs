@@ -33,10 +33,10 @@ pub use units::{
     resolve_unit_scale, scale_mesh_to_mm, scale_scene_to_mm, scene_aabb, UnitMode, UnitScale,
 };
 
-use forma_core::export::export_mesh_bytes;
+use forma_core::export::{export_mesh_bytes, write_glb_bytes_with_unit};
 use forma_core::import::import_mesh_bytes_with_opts;
 use forma_core::math::{Aabb, Vec3};
-use forma_core::{PolyMesh, Scene};
+use forma_core::{PolyMesh, Scene, Unit};
 use forma_lang::{eval_script, Dialect};
 use std::io::Read;
 use std::path::Path;
@@ -351,9 +351,9 @@ impl LoadedInput {
             "stl" | "obj" => export_mesh_bytes(&self.to_merged_mesh(), &ext_low).map_err(PrintError::Export),
             "glb" => match &self.geometry {
                 LoadedGeometry::Scene(s) if s.part_names().len() > 1 => {
-                    Ok(s.export_scene_glb_bytes(true)?)
+                    Ok(s.export_scene_glb_bytes_with_unit(Default::default(), Unit::Millimeter)?)
                 }
-                _ => export_mesh_bytes(&self.to_merged_mesh(), "glb").map_err(PrintError::Export),
+                _ => write_glb_bytes_with_unit(&self.to_merged_mesh(), true, Unit::Millimeter).map_err(PrintError::Export),
             },
             "" => Err(PrintError::Export(
                 "unsupported output format '<none>' (supported: .3mf, .step, .stl, .obj, .glb)"

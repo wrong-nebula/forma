@@ -454,6 +454,10 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
     /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
     pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
+        self.export_scene_glb_bytes_with_unit(opts, self.unit)
+    }
+
+    pub fn export_scene_glb_bytes_with_unit(&self, opts: GlbSceneOptions, unit: Unit) -> Result<Vec<u8>, SceneError> {
         let mut nodes: Vec<SceneExportNode<'_>> = Vec::with_capacity(
             self.parts.len() + self.instances.values().map(Vec::len).sum::<usize>(),
         );
@@ -475,7 +479,7 @@ impl Scene {
                 });
             }
         }
-        crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
+        crate::export::write_scene_glb_bytes_with_options(&nodes, unit, opts)
             .map_err(SceneError::OpFailed)
     }
 
