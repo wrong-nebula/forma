@@ -34,6 +34,33 @@ fn contact_coplanar_and_positive_gap() {
 }
 
 #[test]
+fn contact_band_scales_with_part_size() {
+    for (size, gap) in [(1e-3, 1e-6), (1.0, 1e-6), (1e6, 1e-3)] {
+        let a = make_box(size, size, size, 0);
+        let mut b = make_box(size, size, size, 1);
+        b.translate(Vec3::new(size + gap, 0.0, 0.0));
+        let hit = clearance(&a, &b);
+        assert!(
+            !hit.intersecting,
+            "size={size}: a {gap} gap must stay clear"
+        );
+        let rel = (hit.min_distance - gap).abs() / gap;
+        assert!(
+            rel < 1e-6,
+            "size={size}: distance {} vs gap {gap}",
+            hit.min_distance
+        );
+
+        let mut touching = make_box(size, size, size, 2);
+        touching.translate(Vec3::new(size, 0.0, 0.0));
+        assert!(
+            clearance(&a, &touching).intersecting,
+            "size={size}: exact contact must still intersect"
+        );
+    }
+}
+
+#[test]
 fn contained_islands_are_independent_of_order() {
     let outer = bar(0.5, 0.5, 0.5, Vec3::ZERO);
     let inner = bar(0.03, 0.08, 0.01, Vec3::new(0.1, 0.1, 0.1));
