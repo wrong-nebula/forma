@@ -6,6 +6,7 @@ Exact interface contracts verified against `wrong-nebula/forma` `v0.4.5` (`crate
 
 - **Executables**: native `forma-mcp` (`crates/forma-mcp`) or npm WASM `forma-3d-mcp` / `forma-3d mcp` (`bin/forma-mcp.mjs`).
 - **Transport**: newline-delimited JSON-RPC 2.0 over stdin/stdout.
+- **Frame limit** (native server): a single request line larger than 16 MiB is rejected with JSON-RPC error `-32600`; the rest of the line is drained and the session stays usable.
 - **Protocol version**: `"2024-11-05"`.
 - **Server identity**: `{ "name": "forma-mcp", "version": "0.4.5" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
