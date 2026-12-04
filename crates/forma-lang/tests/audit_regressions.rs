@@ -580,3 +580,25 @@ fn issue_116_lattice_mast_crossing_box_and_tube_beams() {
         );
     }
 }
+
+#[test]
+fn glb_materials_use_the_gltf_defaults_for_omitted_pbr_factors() {
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let bin: Vec<u8> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+    for (material, metallic, roughness) in [
+        ("{}", 1.0, 1.0),
+        (r#"{"pbrMetallicRoughness":{"metallicFactor":0.25}}"#, 0.25, 1.0),
+        (r#"{"pbrMetallicRoughness":{"roughnessFactor":0.5}}"#, 1.0, 0.5),
+    ] {
+        let doc = r#"{
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+            "buffers":[{"byteLength":36}], "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}], "materials":[MATERIAL]
+        }"#.replace("MATERIAL", material);
+        let mesh = read_glb_bytes(&make_glb(&doc, &bin)).unwrap();
+        let mat = &mesh.materials[mesh.faces[0].mat_id as usize];
+        assert_eq!(mat.color, [1.0; 4]);
+        assert_eq!((mat.metallic, mat.roughness), (metallic, roughness));
+    }
+}
