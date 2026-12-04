@@ -79,7 +79,7 @@ add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate) remesh(remesh,bisect,load) scene(group,inst)"#;
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate) remesh(remesh,bisect,load) scene(group,inst) render(camera,clips)"#;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -121,7 +121,12 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Smooth Normals & LSCM UVs:\n\
              - `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2\n\
-             - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0"
+             - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0 (UV seams kept)\n\
+             - `textures(max=1024, format=webp|png|jpeg, q=85)` — downscale/re-encode embedded textures\n\
+             - `paint(color=(r,g,b), emissive=(r,g,b), strength=1, box=[(x0,y0,z0),(x1,y1,z1)], uv=[(u0,v0),(u1,v1)], faces=tag)` — recolour/light faces whose centroid is in the box and/or mean UV in the rect (glTF v down)\n\
+             - `lit(metallic=0, roughness=0.9)` — unlit-looking imports (emissive texture, no base texture) become lit PBR: texture to base colour, emission off\n\
+             - textured imports keep UVs+materials through `add`/`cut`/`intersect`; tool faces (caps) take `cap=\"nearest\"|\"auto\"|(r,g,b)` or `cap_at=(x,y,z)` (atlas colour there); an axis-aligned `box` cut/intersect is exact\n\
+             - `mirror(x, keep=\"neg\"|\"pos\")` — keep one half and mirror it onto the other, welded at the plane (UVs kept)"
         ),
         "remesh" => Ok(
             "Forma-Pipe // Remesh, Bisect & Import:\n\
@@ -135,10 +140,19 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `part = expr | group(\"pavilion/drum\")` or `group(\"pavilion/drum\", [\"a\", \"b\"])` — build nested glTF parent/child node hierarchies with zero booleans.\n\
              - `inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=..., group=\"pavilion/grille\", name=\"bar\")` — spawn lightweight instances sharing 1 `Arc<PolyMesh>` prototype (O(1) RAM, 1-line observe summary, shared glTF mesh).\n\
              - Automatic O(V) GLB deduplication also collapses identical/translated/rotated/scaled parts into 1 shared glTF mesh automatically.\n\
+             - A `.glb` scene with any textured or rigged part is written part by part: textures, skins and clips are kept, but group paths, dedup and GPU instancing are not.\n\
              - Pass `scene: true` to MCP `export` (or `--scene` in `forma eval` / `forma render` / `forma draw`) to export ALL named parts & instances together (`.glb`/`.blend` hierarchy, `.obj` `o <name>` groups, multi-`<object>` `.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg` previews). Without `--scene`, only the last-modified part exports.\n\
              - Prefix temporary/helper meshes with `_` (e.g. `_bar = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part or instance set with `del(\"name\")`."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "render" | "view" | "anim" => Ok(
+            "Forma-Pipe // Camera Renders & Rigged Clips:\n\
+             - MCP `export(path=\"x.png\", size=720, view=\"ortho yaw=45 pitch=55 ground=0.62,0.55,0.45 clip=Walk t=0.5 in_place\")` — one camera instead of the 4-view sheet\n\
+             - view keys: `ortho|persp`, `yaw`, `pitch`, `fov`, `fit`, `ortho-scale`, `target=x,y,z`, `sun=x,y,z|camera-left`, `sun-color`, `sun-strength`, `sun-angle`, `sky`, `sky-strength`, `ground=r,g,b|none`, `ground-z`, `ss=1..4`, `exposure`, `shadows=false`; rigged parts: `clip=NAME`, `t=SECONDS`, `in_place`\n\
+             - CLI: the same keys as flags (`--yaw 45`), plus `--turntable spin.mp4 --frames 120`, `--clip-list`, `--anim walk.mp4 --clip Walk --loops 4 --in-place`\n\
+             - `load()` keeps glTF skins, joints and TRS clips; `move/scale/rot/decimate` keep the rig; `.glb` export writes it back\n\
+             - `reweight(joint=\"RightForeArm\", box=[(x0,y0,z0),(x1,y1,z1)], amount=1)` — bind the vertices in the box (bind pose) to one joint (`prefix:` optional)"
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, render)")),
     }
 }
 

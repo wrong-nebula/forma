@@ -1812,6 +1812,11 @@ pub fn array_radial(
     array_radial_ex(mesh, count, 0.0, 'z', union_all, op_id)
 }
 
+/// A decimation triangle: corner vertices, material index, tags.
+type DecTri = ([usize; 3], u16, SmallVec<[String; 2]>);
+/// (removed wedge UV, material) -> kept wedge UV, for a collapse that moves corners across a seam.
+type WedgeMap = SmallVec<[([f32; 2], u16, [f32; 2]); 2]>;
+
 /// Topology-preserving Quadric Error Metric (QEM) mesh decimation with Edelsbrunner Link-Condition.
 /// Reduces face count toward `target_ratio` (in `(0.05..=1.0]`) or `target_faces` while keeping
 /// watertight manifold solids watertight (`NM=0`) and preventing normal flips.
@@ -1830,11 +1835,27 @@ pub fn decimate_mesh(
     let ratio = target_ratio.clamp(0.05, 1.0);
     // Triangulate into working mesh
     let mut verts: Vec<Vec3> = mesh.verts.clone();
+    // Skin influences follow collapses (blended by where the new point sits on the edge).
+    let skin = mesh.skin.as_ref().filter(|s| s.joints.len() == mesh.verts.len() && s.weights.len() == mesh.verts.len());
+    let mut infl: Option<Vec<([u16; 4], [f32; 4])>> = skin.map(|s| s.joints.iter().copied().zip(s.weights.iter().copied()).collect());
     let mut tris: Vec<([usize; 3], u16, SmallVec<[String; 2]>)> = Vec::new();
+    // UV-aware mode: every face carries per-corner UVs, so collapses must respect UV seams.
+    let has_uv = mesh.faces.iter().all(|f| f.uvs.len() == f.verts.len());
+    let mut tri_uv: Vec<[[f32; 2]; 3]> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+        if has_uv {
+            for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+                let tri = [f.verts[ca], f.verts[cb], f.verts[cc]];
+                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                    tris.push((tri, f.mat_id, f.tags.clone()));
+                    tri_uv.push([f.uvs[ca], f.uvs[cb], f.uvs[cc]]);
+                }
+            }
+        } else {
+            for tri in mesh.triangulate_face(fi) {
+                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                    tris.push((tri, f.mat_id, f.tags.clone()));
+                }
             }
         }
     }
@@ -1996,6 +2017,30 @@ pub fn decimate_mesh(
     }
 
     let mut live_count = orig_tris;
+
+    // UV wedge of vertex `vi` in live triangle `ti`.
+    let corner_uv = |ti: usize, vi: usize, tris: &[DecTri], tri_uv: &[[[f32; 2]; 3]]| -> [f32; 2] {
+        let t = tris[ti].0;
+        let k = if t[0] == vi { 0 } else if t[1] == vi { 1 } else { 2 };
+        tri_uv[ti][k]
+    };
+    let uv_eq = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() <= 1e-6 && (a[1] - b[1]).abs() <= 1e-6;
+    // A vertex is on a seam when its live corners disagree on UV or material.
+    let is_seam = |vi: usize, v_tris: &[Vec<usize>], alive_tri: &[bool], tris: &[DecTri], tri_uv: &[[[f32; 2]; 3]]| -> bool {
+        let mut first: Option<([f32; 2], u16)> = None;
+        for &ti in &v_tris[vi] {
+            if !alive_tri[ti] { continue; }
+            let w = (corner_uv(ti, vi, tris, tri_uv), tris[ti].1);
+            match first {
+                None => first = Some(w),
+                Some(f) => if f.1 != w.1 || !uv_eq(f.0, w.0) { return true; },
+            }
+        }
+        false
+    };
+    let uv_area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f64 {
+        ((b[0] - a[0]) as f64) * ((c[1] - a[1]) as f64) - ((b[1] - a[1]) as f64) * ((c[0] - a[0]) as f64)
+    };
     let mut nbrs_u: Vec<usize> = Vec::with_capacity(16);
     let mut nbrs_v: Vec<usize> = Vec::with_capacity(16);
 
@@ -2004,6 +2049,73 @@ pub fn decimate_mesh(
         let (u, v) = (item.u, item.v);
         if !alive_vert[u] || !alive_vert[v] || vert_ver[u] != item.ver_u || vert_ver[v] != item.ver_v {
             continue;
+        }
+        // keep: surviving vertex, rem: removed vertex, new_p/new_uv: where keep ends up.
+        let (mut keep, mut rem, mut new_p) = (u, v, item.best_pt);
+        let mut new_uv: Option<[f32; 2]> = None; // Some(uv) => every corner of keep becomes uv (interior collapse)
+        // (rem wedge uv, material) -> keep wedge uv, for rem's corners that move onto keep.
+        let mut wedge_map: WedgeMap = SmallVec::new();
+        if has_uv {
+            let seam_u = is_seam(u, &v_tris, &alive_tri, &tris, &tri_uv);
+            let seam_v = is_seam(v, &v_tris, &alive_tri, &tris, &tri_uv);
+            let shared: SmallVec<[usize; 2]> = v_tris[u].iter().copied()
+                .filter(|&ti| alive_tri[ti] && tris[ti].0.contains(&v)).collect();
+            let Some(&t0) = shared.first() else { continue };
+            if !seam_u && !seam_v {
+                // Interior of one chart: optimal point, UV interpolated along the edge.
+                let (pu, pv) = (verts[u], verts[v]);
+                let d = pv - pu;
+                let t = if d.len_sq() > 1e-30 { ((new_p - pu).dot(d) / d.len_sq()).clamp(0.0, 1.0) } else { 0.0 };
+                let (a, b) = (corner_uv(t0, u, &tris, &tri_uv), corner_uv(t0, v, &tris, &tri_uv));
+                let uv = [a[0] + (b[0] - a[0]) * t as f32, a[1] + (b[1] - a[1]) * t as f32];
+                new_uv = Some(uv);
+                wedge_map.push((b, tris[t0].1, uv));
+            } else {
+                // Half-edge collapse rem -> keep (keep stays put). Each of rem's wedges must be one the
+                // shared triangles carry, which tells us keep's wedge in that chart.
+                let build = |rem: usize, keep: usize| -> Option<WedgeMap> {
+                    let mut map: WedgeMap = SmallVec::new();
+                    for &ti in &shared {
+                        let (r, k, m) = (corner_uv(ti, rem, &tris, &tri_uv), corner_uv(ti, keep, &tris, &tri_uv), tris[ti].1);
+                        match map.iter().find(|e| e.1 == m && uv_eq(e.0, r)) {
+                            Some(e) if !uv_eq(e.2, k) => return None, // ambiguous: same rem wedge, two keep wedges
+                            Some(_) => {}
+                            None => map.push((r, m, k)),
+                        }
+                    }
+                    for &ti in &v_tris[rem] {
+                        if !alive_tri[ti] { continue; }
+                        let (r, m) = (corner_uv(ti, rem, &tris, &tri_uv), tris[ti].1);
+                        if !map.iter().any(|e| e.1 == m && uv_eq(e.0, r)) {
+                            return None; // rem has a wedge the edge doesn't border: collapsing would tear it
+                        }
+                    }
+                    Some(map)
+                };
+                // Prefer removing the interior vertex; otherwise slide along the seam either way.
+                let order: [(usize, usize); 2] = if seam_v && !seam_u { [(u, v), (v, u)] } else { [(v, u), (u, v)] };
+                let mut chosen = None;
+                for (r, k) in order {
+                    if let Some(map) = build(r, k) {
+                        chosen = Some((r, k, map));
+                        break;
+                    }
+                }
+                let Some((r, k, map)) = chosen else { continue };
+                rem = r;
+                keep = k;
+                new_p = verts[k];
+                wedge_map = map;
+            }
+            // Lazy re-scoring: a half-edge collapse costs more than the optimal point queued for it.
+            if new_uv.is_none() {
+                let q = quadrics[u].add(&quadrics[v]);
+                let cost = q.eval(new_p) + (verts[u] - verts[v]).len_sq() * 1e-10;
+                if cost > item.cost + 1e-12 {
+                    heap.push(EdgeItem { cost, ..item });
+                    continue;
+                }
+            }
         }
 
         // Gather neighbors of u and v across live incident triangles
@@ -2065,7 +2177,6 @@ pub fn decimate_mesh(
         }
 
         // Normal-flip & degeneracy check on all surviving incident triangles
-        let new_p = item.best_pt;
         let mut bad = false;
         for &ti in v_tris[u].iter().chain(v_tris[v].iter()) {
             if !alive_tri[ti] { continue; }
@@ -2089,23 +2200,70 @@ pub fn decimate_mesh(
         if bad {
             continue;
         }
+        // UV fold check: no surviving triangle may flip or collapse in texture space.
+        if has_uv {
+            for &ti in v_tris[u].iter().chain(v_tris[v].iter()) {
+                if !alive_tri[ti] { continue; }
+                let t = tris[ti].0;
+                if t.contains(&u) && t.contains(&v) { continue; }
+                let old = tri_uv[ti];
+                let mut nw = old;
+                for k in 0..3 {
+                    if t[k] == rem {
+                        let m = tris[ti].1;
+                        if let Some(e) = wedge_map.iter().find(|e| e.1 == m && uv_eq(e.0, old[k])) { nw[k] = e.2; }
+                    }
+                    if t[k] == keep { if let Some(uv) = new_uv { nw[k] = uv; } }
+                }
+                let (a0, a1) = (uv_area(old[0], old[1], old[2]), uv_area(nw[0], nw[1], nw[2]));
+                if a0.abs() > 1e-14 && (a1 * a0 <= 0.0) {
+                    bad = true;
+                    break;
+                }
+            }
+            if bad {
+                continue;
+            }
+        }
 
-        // Perform collapse: merge v into u at new_p
+        // Perform collapse: merge rem into keep at new_p
+        let (u, v) = (keep, rem);
+        if let Some(inf) = infl.as_mut() {
+            let d = verts[v] - verts[u];
+            let t = if d.len_sq() > 1e-30 { ((new_p - verts[u]).dot(d) / d.len_sq()).clamp(0.0, 1.0) } else { 0.5 };
+            inf[u] = crate::skin::blend_influences(inf[u], inf[v], t as f32);
+        }
         verts[u] = new_p;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
         alive_vert[v] = false;
         vert_ver[u] = vert_ver[u].wrapping_add(1);
+        if has_uv {
+            if let Some(uv) = new_uv {
+                for &ti in &v_tris[u] {
+                    if !alive_tri[ti] { continue; }
+                    let k = tris[ti].0.iter().position(|&x| x == u).expect("live triangles around u contain u");
+                    tri_uv[ti][k] = uv;
+                }
+            }
+        }
 
         let moved = std::mem::take(&mut v_tris[v]);
         for ti in moved {
             if !alive_tri[ti] { continue; }
-            let t = &mut tris[ti].0;
-            if t[0] == u || t[1] == u || t[2] == u {
+            if tris[ti].0.contains(&u) {
                 alive_tri[ti] = false;
                 live_count = live_count.saturating_sub(1);
             } else {
-                for slot in t.iter_mut() {
-                    if *slot == v { *slot = u; }
+                let m = tris[ti].1;
+                let t = &mut tris[ti].0;
+                for (k, slot) in t.iter_mut().enumerate() {
+                    if *slot == v {
+                        *slot = u;
+                        if has_uv {
+                            let old = tri_uv[ti][k];
+                            if let Some(e) = wedge_map.iter().find(|e| e.1 == m && uv_eq(e.0, old)) { tri_uv[ti][k] = e.2; }
+                        }
+                    }
                 }
                 v_tris[u].push(ti);
             }
@@ -2134,6 +2292,7 @@ pub fn decimate_mesh(
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
+    let mut out_infl: Vec<([u16; 4], [f32; 4])> = Vec::new();
     for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
         let mut nv = SmallVec::<[usize; 4]>::new();
@@ -2143,6 +2302,9 @@ pub fn decimate_mesh(
                 None => {
                     let id = out.add_vert(verts[vi]);
                     remap[vi] = Some(id);
+                    if let Some(inf) = &infl {
+                        out_infl.push(inf[vi]);
+                    }
                     id
                 }
             };
@@ -2151,6 +2313,20 @@ pub fn decimate_mesh(
         let fi = out.add_face(nv, op_id, None);
         out.faces[fi].mat_id = mat_id;
         out.faces[fi].tags = tags;
+        if has_uv {
+            out.faces[fi].uvs = tri_uv[ti].to_vec();
+        }
+    }
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+    if let (Some(s), true) = (skin, infl.is_some() && out_infl.len() == out.verts.len()) {
+        out.skin = Some(Box::new(crate::skin::Skin {
+            rig: std::sync::Arc::clone(&s.rig),
+            root: s.root,
+            bind_fix: s.bind_fix,
+            joints: out_infl.iter().map(|e| e.0).collect(),
+            weights: out_infl.iter().map(|e| e.1).collect(),
+        }));
     }
     out.ensure_outward_winding();
     Ok(out)

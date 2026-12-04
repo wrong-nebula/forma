@@ -10,6 +10,20 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 smallvec = { version = "1.16", features = ["serde"] }
+png = { version = "0.18", optional = true }
+zune-jpeg = { version = "0.5", optional = true }
+zune-core = { version = "0.5", optional = true }
+image-webp = { version = "0.2", optional = true }
+webp = { version = "0.3", optional = true, default-features = false }
+jpeg-encoder = { version = "0.7", optional = true }
+
+[features]
+default = ["textures"]
+# Decode PNG/JPEG/WebP textures and encode PNG / JPEG / lossless WebP (pure Rust, works on wasm32).
+# JPEG encoding uses jpeg-encoder, based in part on the work of the Independent JPEG Group.
+textures = ["dep:png", "dep:zune-jpeg", "dep:zune-core", "dep:image-webp", "dep:jpeg-encoder"]
+# Lossy WebP encoding via libwebp (C, native targets only).
+webp-lossy = ["textures", "dep:webp"]
 
 [lints]
 workspace = true
