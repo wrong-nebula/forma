@@ -46,6 +46,36 @@ fn pipe_rejects_extra_positional_arguments() {
 }
 
 #[test]
+fn pipe_rejects_duplicate_keyword_arguments() {
+    for (src, key) in [
+        ("p = box(sx=1, sx=2)", "sx"),
+        (
+            "p = box(1,1,1) | mat(\"m\", metallic=0.1, metallic=0.9)",
+            "metallic",
+        ),
+    ] {
+        let e = pipe_err(src);
+        assert!(
+            e.contains("duplicate keyword argument") && e.contains(key),
+            "{src} -> {e}"
+        );
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1)").unwrap();
+    let e = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "b = box(1,1,1) | mat(\"m\", metallic=0.1, metallic=0.9)",
+    )
+    .unwrap_err();
+    assert!(e.contains("duplicate keyword argument 'metallic'"), "{e}");
+    assert_eq!(s.part_names(), vec!["a".to_string()]);
+}
+
+#[test]
 fn pipe_valid_forms_from_the_spec_evaluate() {
     for src in [
         "p = box(1,2,3)",
@@ -73,6 +103,7 @@ fn pipe_valid_forms_from_the_spec_evaluate() {
         "p = cut(box(2,2,2), cyl(0.5,3))",
         "p = box(1,1,1) | subsurf(1)",
         "p = box(1,1,1) | mat(\"steel\", color=(0.5,0.5,0.5))",
+        "p = box(1,1,1) | mat(\"steel\", metallic=0.9, roughness=0.4)",
         "p = text3d(\"AB-12\", height=0.5, depth=0.1)",
     ] {
         let mut s = Scene::new();
