@@ -613,12 +613,13 @@ impl PolyMesh {
     }
 
     pub fn signed_volume(&self) -> f64 {
+        let origin = self.verts.first().copied().unwrap_or(Vec3::ZERO);
         let mut vol6 = 0.0;
         for fi in 0..self.faces.len() {
             for [a, b, c] in self.triangulate_face(fi) {
-                let va = self.verts[a];
-                let vb = self.verts[b];
-                let vc = self.verts[c];
+                let va = self.verts[a] - origin;
+                let vb = self.verts[b] - origin;
+                let vc = self.verts[c] - origin;
                 vol6 += va.dot(vb.cross(vc));
             }
         }
