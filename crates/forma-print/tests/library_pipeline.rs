@@ -262,6 +262,20 @@ fn test_cnc_kitchen_m2_to_m5_heat_insert_bosses() {
 }
 
 #[test]
+fn auto_units_use_the_forma_model_unit_before_the_scale_multiplier() {
+    for (symbol, factor) in [("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("ft", 304.8), ("um", 0.001)] {
+        let script = format!("units(\"{symbol}\")\np = box(2,1,1)");
+        let loaded = load_input_or_inline(&script).unwrap();
+        let unit = loaded.resolve_units_and_scale(UnitMode::Auto, Some(2.0)).unwrap();
+        assert_eq!(unit.source_unit, symbol);
+        let mm = loaded.try_scaled_to_mm(unit.scale_to_mm).unwrap();
+        assert!((mm.aabb().size().x - 4.0 * factor).abs() < 1e-9);
+        let overridden = loaded.resolve_units_and_scale(UnitMode::Meters, None).unwrap();
+        assert_eq!(overridden.scale_to_mm, 1000.0);
+    }
+}
+
+#[test]
 fn test_unit_bridge_and_input_formats_stl_obj_glb_forma() {
     let dir = TempDirGuard::new("lib_units_formats");
     let mut box_mm = make_box(40.0, 30.0, 20.0, 1);

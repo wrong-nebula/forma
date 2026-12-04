@@ -198,7 +198,16 @@ impl LoadedInput {
                 )));
             }
         }
-        let mut unit = resolve_unit_scale(mode, None, self.is_forma_source, &self.aabb())?;
+        let bb = self.aabb();
+        let mut unit = match (&self.geometry, mode) {
+            (LoadedGeometry::Scene(scene), UnitMode::Auto) if scene.unit != forma_core::Unit::Meter => {
+                let factor = scene.unit.meters_per_unit() * 1000.0;
+                let mut resolved = resolve_unit_scale(mode, Some(factor), self.is_forma_source, &bb)?;
+                resolved.source_unit = scene.unit.symbol().into();
+                resolved
+            }
+            _ => resolve_unit_scale(mode, None, self.is_forma_source, &bb)?,
+        };
         if let Some(mult) = scale_multiplier {
             let combined = unit.scale_to_mm * mult;
             if !combined.is_finite() || combined <= 0.0 {
@@ -206,7 +215,6 @@ impl LoadedInput {
                     "combined unit scale must be finite and > 0, got {combined}"
                 )));
             }
-            let bb = self.aabb();
             let is_empty_sentinel = bb.min == Vec3::splat(f64::INFINITY)
                 && bb.max == Vec3::splat(f64::NEG_INFINITY);
             if !is_empty_sentinel
