@@ -57,3 +57,31 @@ fn issue_84_strict_invariant_failure_exits_with_code_3() {
     assert_eq!(code_ok, 0);
     assert!(stdout_ok.contains("WT=ok"));
 }
+
+#[test]
+fn closed_stdout_preserves_eval_exit_status() {
+    for (script, expected) in [
+        ("p = box(1,1,1)", 0),
+        ("p = box(", 1),
+        ("p = torus(0.5,1)", 3),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_forma"))
+            .args(["eval", "--strict", "--json", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take().unwrap());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(expected), "{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+}
