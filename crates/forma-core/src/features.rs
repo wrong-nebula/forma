@@ -781,6 +781,37 @@ fn detect_cylinders(
     (cylinders, claimed)
 }
 
+/// A point on face `fi`: its vertex average for triangles and convex faces, otherwise the centroid
+/// of its largest triangle.
+fn face_surface_point(mesh: &PolyMesh, fi: usize, avg: Vec3) -> Vec3 {
+    if mesh.faces[fi].verts.len() <= 3 {
+        return avg;
+    }
+    let tris = mesh.triangulate_face(fi);
+    let n = mesh.face_normal(fi);
+    // Convex test: every triangle of a fan from vertex 0 faces the same way.
+    let fv = &mesh.faces[fi].verts;
+    let convex = (1..fv.len() - 1).all(|i| {
+        let (a, b, c) = (mesh.verts[fv[0]], mesh.verts[fv[i]], mesh.verts[fv[i + 1]]);
+        (b - a).cross(c - a).dot(n) > 0.0
+    }) && (0..fv.len()).all(|i| {
+        let (a, b, c) = (mesh.verts[fv[i]], mesh.verts[fv[(i + 1) % fv.len()]], mesh.verts[fv[(i + 2) % fv.len()]]);
+        (b - a).cross(c - b).dot(n) >= -1e-12
+    });
+    if convex {
+        return avg;
+    }
+    let mut best = (f64::NEG_INFINITY, avg);
+    for [a, b, c] in tris {
+        let (pa, pb, pc) = (mesh.verts[a], mesh.verts[b], mesh.verts[c]);
+        let area = (pb - pa).cross(pc - pa).len();
+        if area > best.0 {
+            best = (area, (pa + pb + pc) / 3.0);
+        }
+    }
+    best.1
+}
+
 fn detect_symmetry(
     mesh: &PolyMesh,
     face_valid: &[bool],
@@ -1160,6 +1191,11 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     let face_c: Vec<Vec3> = (0..nf)
         .map(|fi| if face_valid[fi] { mesh.face_centroid(fi) } else { Vec3::ZERO })
         .collect();
+    // A point guaranteed to lie on each face, for probes that must start on the surface: the vertex
+    // average of a concave face (a U-shaped cap) can fall in open space (#185).
+    let face_probe: Vec<Vec3> = (0..nf)
+        .map(|fi| if face_valid[fi] { face_surface_point(mesh, fi, face_c[fi]) } else { Vec3::ZERO })
+        .collect();
     let total_area: f64 = face_a.iter().filter(|a| a.is_finite()).sum();
 
     let face_adj = build_face_adjacency(mesh, &face_valid);
@@ -1194,9 +1230,9 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     });
     planes.truncate(16);
 
-    let symmetry = detect_symmetry(mesh, &face_valid, &face_a, &face_c, &bb, diag);
+    let symmetry = detect_symmetry(mesh, &face_valid, &face_a, &face_probe, &bb, diag);
     let wall_thickness =
-        estimate_wall_thickness(mesh, &face_valid, &face_n, &face_a, &face_c, total_area, diag);
+        estimate_wall_thickness(mesh, &face_valid, &face_n, &face_a, &face_probe, total_area, diag);
 
     MeshFeatures {
         bbox_min: bb.min.to_array(),
