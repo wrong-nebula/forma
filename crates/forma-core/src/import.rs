@@ -525,6 +525,10 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
+                    // Slot 0 stays the default material so primitives without one keep it (#187).
+                    if out.materials.is_empty() {
+                        out.materials.push(Material::default());
+                    }
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -607,6 +611,13 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
 
     if out.faces.is_empty() {
         return Err("GLB contained no triangle meshes".into());
+    }
+    // Drop the reserved default slot when every face has a real material.
+    if !out.materials.is_empty() && out.faces.iter().all(|f| f.mat_id != 0) {
+        out.materials.remove(0);
+        for f in &mut out.faces {
+            f.mat_id -= 1;
+        }
     }
     ensure_outward_winding_if_closed(&mut out);
     Ok(out)
