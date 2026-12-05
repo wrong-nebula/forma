@@ -73,6 +73,7 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
   ```text
   Run `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/forma/main/docs/agent-setup.md`, read all of it, and set up Forma for me.
   ```
+- [Rigid assembly gateway](examples/rigid-stack/README.md) for textured, animated mechanisms and optional RootCause environments.
 - **Agent setup runbook:** [`docs/agent-setup.md`](docs/agent-setup.md)
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
