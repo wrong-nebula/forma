@@ -233,10 +233,12 @@ fn parse_prim(
         match tokens[idx] {
             "ax" => {
                 idx += 1;
-                if idx < tokens.len() {
-                    axis = tokens[idx].chars().next().unwrap_or('z');
-                    idx += 1;
+                match tokens.get(idx) {
+                    Some(t) if is_axis_tok(t) => axis = t.chars().next().unwrap(),
+                    Some(t) => return Err(format!("line {line}: ax: invalid axis '{t}' (usage: ax x|y|z)")),
+                    None => return Err(format!("line {line}: ax requires x|y|z")),
                 }
+                idx += 1;
             }
             "rot" => {
                 if idx + 4 > tokens.len() {

@@ -138,6 +138,75 @@ fn compact_rejects_trailing_tokens_and_bad_enums() {
 }
 
 #[test]
+fn pipe_rejects_an_axis_other_than_x_y_z() {
+    // cyl/cone/pipe reject any axis but x, y or z, as mirror("q") and align("q", ...) do, instead of
+    // building the part along z. A bare x, y or z that names a variable or part is that value, so
+    // the message says what it got and to quote the axis.
+    for (src, needle) in [
+        ("p = cyl(0.5, 2, axis=\"q\")", "line 1: cyl(): invalid axis 'q' (use x, y, z)"),
+        ("p = cyl(0.5, 2, axis=\"xx\")", "cyl(): invalid axis 'xx'"),
+        ("p = cyl(0.5, 2, 32, \"Q\")", "cyl(): invalid axis 'Q'"),
+        ("p = cyl(0.5, 2, axis=5)", "cyl(): invalid axis: got 5, not x, y or z"),
+        (
+            "x = 2\np = cyl(0.5, 2, axis=x)",
+            "line 2: cyl(): invalid axis: got 2, not x, y or z (quote the axis if a variable or part has that name)",
+        ),
+        ("z = box(1)\np = cyl(0.5, 2, axis=z)", "line 2: cyl(): invalid axis: got a mesh, not x, y or z"),
+        ("p = cyl(0.5, 2, axis=(1,0,0))", "cyl(): invalid axis: got a list, not x, y or z"),
+        ("p = cone(0.5, 0.25, 2, axis=\"q\")", "cone(): invalid axis 'q'"),
+        ("p = pipe(0.5, 0.25, 2, axis=\"q\")", "pipe(): invalid axis 'q'"),
+        ("p = pipe(0.5, 0.25, 2, 32, \"q\")", "pipe(): invalid axis 'q'"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn compact_rejects_an_axis_other_than_x_y_z() {
+    // `ax` takes x, y or z (any case) like the inline axis token; any other token or a missing
+    // value is an error instead of a part left on z.
+    for (src, needle) in [
+        ("new a cyl 0.5 2 ax q", "line 1: ax: invalid axis 'q' (usage: ax x|y|z)"),
+        ("new a cyl 0.5 2 ax xq", "ax: invalid axis 'xq'"),
+        ("new a box 2 2 2\nsub a cyl 0.3 3 ax q", "line 2: ax: invalid axis 'q'"),
+        ("new a cyl 0.5 2 ax", "line 1: ax requires x|y|z"),
+    ] {
+        let e = compact_err(src);
+        assert!(e.contains(needle), "{src:?} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn valid_primitive_axes_orient_the_part() {
+    // cyl(0.5, 2) is 1 x 1 x 2 along z; axis x lays it along x and axis y along y, in any case.
+    // cone's 4th positional argument is segs, not an axis.
+    for (dialect, src, want) in [
+        (Dialect::Pipe, "p = cyl(0.5, 2)", [1.0, 1.0, 2.0]),
+        (Dialect::Pipe, "p = cyl(0.5, 2, axis=z)", [1.0, 1.0, 2.0]),
+        (Dialect::Pipe, "p = cyl(0.5, 2, axis=x)", [2.0, 1.0, 1.0]),
+        (Dialect::Pipe, "p = cyl(0.5, 2, axis=\"X\")", [2.0, 1.0, 1.0]),
+        (Dialect::Pipe, "p = cyl(0.5, 2, 32, \"y\")", [1.0, 2.0, 1.0]),
+        (Dialect::Pipe, "p = cone(0.5, 0.25, 2, 16)", [1.0, 1.0, 2.0]),
+        (Dialect::Pipe, "p = cone(0.5, 0.25, 2, axis=y)", [1.0, 2.0, 1.0]),
+        (Dialect::Pipe, "p = pipe(0.5, 0.25, 2, 32, \"x\")", [2.0, 1.0, 1.0]),
+        (Dialect::Compact, "new p cyl 0.5 2 ax x", [2.0, 1.0, 1.0]),
+        (Dialect::Compact, "new p cyl 0.5 2 ax Y", [1.0, 2.0, 1.0]),
+        (Dialect::Compact, "new p cyl 0.5 2 x", [2.0, 1.0, 1.0]),
+    ] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        if let Err(e) = eval_script(&mut s, dialect, src) {
+            panic!("valid script rejected: {src} -> {e}");
+        }
+        let got = forma_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+    }
+}
+
+#[test]
 fn pipe_count_arguments_must_be_whole_and_non_negative() {
     for src in [
         "p = cyl(1,1,segs=-5)",

@@ -296,6 +296,31 @@ fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
     }
 }
 
+/// Orients a z-axis primitive (cyl/cone/pipe) along `axis=` x, y or z in any case (default z).
+/// Any other value is an error, never a silent z.
+fn orient_along_axis(m: &mut PolyMesh, axis: Option<&Val>, ctx: &str) -> Result<(), String> {
+    match axis {
+        None => {}
+        Some(Val::Str(s)) => match s.to_lowercase().as_str() {
+            "x" => m.rotate_deg(0.0, 90.0, 0.0),
+            "y" => m.rotate_deg(90.0, 0.0, 0.0),
+            "z" => {}
+            _ => return Err(format!("{ctx}: invalid axis '{s}' (use x, y, z)")),
+        },
+        // A bare x, y or z that names a variable or part arrives here as that value.
+        Some(v) => {
+            let got = match v {
+                Val::Num(n) => n.to_string(),
+                Val::Bool(b) => b.to_string(),
+                Val::List(_) => "a list".into(),
+                _ => "a mesh".into(),
+            };
+            return Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"));
+        }
+    }
+    Ok(())
+}
+
 fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     if v.is_finite() {
         Ok(v)
@@ -1669,16 +1694,7 @@ impl<'a> Parser<'a> {
                 let segs = whole_count(get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cylinder(r, h, segs, op_id);
-                let axis = kw
-                    .get("axis")
-                    .or_else(|| pos.get(3))
-                    .and_then(|v| v.as_str(&ctx).ok())
-                    .unwrap_or("z");
-                match axis.to_lowercase().as_str() {
-                    "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                    "y" => m.rotate_deg(90.0, 0.0, 0.0),
-                    _ => {}
-                }
+                orient_along_axis(&mut m, kw.get("axis").or_else(|| pos.get(3)), &ctx)?;
                 m
             }
             "cone" | "frustum" => {
@@ -1691,13 +1707,7 @@ impl<'a> Parser<'a> {
                 let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cone(r0, r1, h, segs, op_id);
-                if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
-                    match ax.to_lowercase().as_str() {
-                        "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                        "y" => m.rotate_deg(90.0, 0.0, 0.0),
-                        _ => {}
-                    }
-                }
+                orient_along_axis(&mut m, kw.get("axis"), &ctx)?;
                 m
             }
             "sphere" => {
@@ -1793,16 +1803,7 @@ impl<'a> Parser<'a> {
                 warn_if_clamped(self.scene, "pipe", "segs", segs, 6, 128);
                 let mut m = forma_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?;
-                let axis = kw
-                    .get("axis")
-                    .or_else(|| pos.get(4))
-                    .and_then(|v| v.as_str(&ctx).ok())
-                    .unwrap_or("z");
-                match axis.to_lowercase().as_str() {
-                    "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                    "y" => m.rotate_deg(90.0, 0.0, 0.0),
-                    _ => {}
-                }
+                orient_along_axis(&mut m, kw.get("axis").or_else(|| pos.get(4)), &ctx)?;
                 m
             }
             "loft" => {
