@@ -84,6 +84,52 @@ fn pipe_valid_forms_from_the_spec_evaluate() {
 }
 
 #[test]
+fn pipe_mirror_and_align_reject_an_empty_axis() {
+    // An empty string names no axis: mirror("") and align("", ...) fail rather than act on x and z,
+    // just as mirror() and align() with no axis fail with "missing axis".
+    for (src, needle) in [
+        ("p = box(1,1,1) | mirror(\"\")", "line 1: | mirror(): invalid axis '' (use x, y, z)"),
+        ("p = box(1,1,1) | mirror(axis=\"\", union=false)", "| mirror(): invalid axis ''"),
+        ("p = mirror(box(1,1,1), \"\")", "| mirror(): invalid axis ''"),
+        ("p = box(1,1,1) | align(\"\", min, 0)", "line 1: | align(): invalid axis '' (use x, y, z)"),
+        ("p = box(1,1,1) | align(axis=\"\", mode=max, val=2)", "| align(): invalid axis ''"),
+        ("p = box(1,1,1)\nq = align(p, \"\", center, 1)", "line 2: | align(): invalid axis ''"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn valid_mirror_and_align_axes_act_on_that_axis() {
+    // A unit cube moved to (1,2,3) and mirrored with union reaches -1.5, -2.5 or -3.5 on the
+    // mirrored axis only. Moved to (5,6,7), its lowest corner is (4.5,5.5,6.5), and align shifts
+    // it along the named axis only. Axes take either case, and only their first letter counts.
+    for (dialect, src, want) in [
+        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(x)", [-1.5, 1.5, 2.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"Y\")", [0.5, -2.5, 2.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(axis=z)", [0.5, 1.5, -3.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(1,2,3) | mirror(\"xq\")", [-1.5, 1.5, 2.5]),
+        (Dialect::Pipe, "p = mirror(move(box(1,1,1), 1, 2, 3), \"z\")", [0.5, 1.5, -3.5]),
+        (Dialect::Compact, "new p box 1 1 1\nmov p 1 2 3\nmir p y", [0.5, -2.5, 2.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(x, min, 0)", [0.0, 5.5, 6.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"Y\", max, 1)", [4.5, 0.0, 6.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(axis=z, mode=center, val=2)", [4.5, 5.5, 1.5]),
+        (Dialect::Pipe, "p = box(1,1,1) | move(5,6,7) | align(\"zq\", min, 0)", [4.5, 5.5, 0.0]),
+        (Dialect::Pipe, "p = align(move(box(1,1,1), 5, 6, 7), \"x\", max, -1)", [-2.0, 5.5, 6.5]),
+    ] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        if let Err(e) = eval_script(&mut s, dialect, src) {
+            panic!("valid script rejected: {src} -> {e}");
+        }
+        let got = forma_core::MeshInvariants::compute(s.get_part("p").unwrap()).bbox_min;
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> bbox min {got:?}, want {want:?}");
+    }
+}
+
+#[test]
 fn pipe_unknown_names_get_a_suggestion_and_the_accepted_list() {
     let e = pipe_err("p = bx(1,1,1)");
     assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && e.contains("accepted:"), "{e}");
