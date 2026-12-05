@@ -668,3 +668,42 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+#[test]
+fn section_loop_count_is_scale_invariant_across_units() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    use forma_core::primitives::{make_box, make_cylinder};
+    use forma_core::spatial::section_z;
+
+    // 2 mm rod in metres vs millimetres (64-segment cylinder -> segment length ~9.8e-5 m)
+    let rod_m = make_cylinder(0.001, 0.02, 32, 1);
+    let rod_mm = make_cylinder(1.0, 20.0, 32, 1);
+    assert_eq!(section_z(&rod_m, 0.0).loops, 1);
+    assert_eq!(section_z(&rod_mm, 0.0).loops, 1);
+
+    // Concentric pipe in metres vs millimetres -> always 2 loops (outer + inner bore)
+    let pipe_m = boolean_op(
+        &rod_m,
+        &make_cylinder(0.0005, 0.03, 32, 2),
+        BoolOp::Difference,
+        None,
+        3,
+    )
+    .unwrap();
+    let pipe_mm = boolean_op(
+        &rod_mm,
+        &make_cylinder(0.5, 30.0, 32, 2),
+        BoolOp::Difference,
+        None,
+        3,
+    )
+    .unwrap();
+    assert_eq!(section_z(&pipe_m, 0.0).loops, 2);
+    assert_eq!(section_z(&pipe_mm, 0.0).loops, 2);
+
+    // Tiny 0.2 mm pinhole inside a 1 m plate must also count as 2 loops, not fragment
+    let plate = make_box(1.0, 1.0, 0.02, 1);
+    let pinhole = make_cylinder(0.0001, 0.04, 32, 2);
+    let holed = boolean_op(&plate, &pinhole, BoolOp::Difference, None, 3).unwrap();
+    assert_eq!(section_z(&holed, 0.0).loops, 2);
+}
