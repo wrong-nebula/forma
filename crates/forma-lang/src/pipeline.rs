@@ -658,6 +658,13 @@ impl<'a> Parser<'a> {
                 return Err(format!("script exceeds maximum statement limit ({max_stmts})"));
             }
             self.parse_stmt()?;
+            if !matches!(self.peek(), Tok::Newline | Tok::Eof) {
+                return Err(format!(
+                    "line {}: unexpected {} after end of statement (one statement per line, or separate with ';')",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
             }

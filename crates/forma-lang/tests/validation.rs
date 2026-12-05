@@ -46,6 +46,29 @@ fn pipe_rejects_extra_positional_arguments() {
 }
 
 #[test]
+fn pipe_rejects_a_second_expression_on_the_same_line() {
+    for (src, tok) in [
+        ("x = 5 [2]", "'['"),
+        ("def p(a) = (a, 0, 1)\nz = p(30)[2]", "'['"),
+        ("a = box(1,1,1) box(2,2,2)", "identifier 'box'"),
+        ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains("unexpected") && e.contains(tok) && e.contains("end of statement"), "{src:?} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+    let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
+    assert!(e.starts_with("line 2:"), "{e}");
+
+    // A newline or ';' still separates statements, and a rejected line rolls back.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "a = box(1,1,1); b = box(2,2,2)\nc = sphere(1)").unwrap();
+    assert!(eval_script(&mut s, Dialect::Pipe, "d = box(1,1,1) [2]").is_err());
+    assert_eq!(s.part_names(), vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+}
+
+#[test]
 fn pipe_valid_forms_from_the_spec_evaluate() {
     for src in [
         "p = box(1,2,3)",
