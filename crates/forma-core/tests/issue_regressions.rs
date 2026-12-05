@@ -668,3 +668,28 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+#[test]
+fn issue_183_concave_quad_splits_along_its_inner_diagonal() {
+    use forma_core::math::Vec3;
+    use forma_core::PolyMesh;
+    // Arrowhead: the shorter diagonal (1-3) runs outside the quad; only 0-2 is inside.
+    let mut m = PolyMesh::new();
+    let v: Vec<usize> = [(-5.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]
+        .iter()
+        .map(|&(x, y)| m.add_vert(Vec3::new(x, y, 0.0)))
+        .collect();
+    // CCW seen from +Z: A, D, C, B  ->  reorder so that vertex 1 is the reflex corner.
+    let f = m.add_face(smallvec::smallvec![v[0], v[3], v[1], v[2]], 1, None);
+    let n = m.face_normal(f);
+    let tris = m.triangulate_face(f);
+    assert_eq!(tris.len(), 2);
+    let mut area = 0.0;
+    for [a, b, c] in tris {
+        let cr = (m.verts[b] - m.verts[a]).cross(m.verts[c] - m.verts[a]);
+        assert!(cr.dot(n) > 0.0, "triangle folds against the quad");
+        area += 0.5 * cr.len();
+    }
+    assert!((area - 4.0).abs() < 1e-12, "covers the quad exactly once: {area}");
+}
