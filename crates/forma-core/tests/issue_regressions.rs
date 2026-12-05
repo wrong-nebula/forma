@@ -668,3 +668,99 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+fn grid_box(lo: [f64; 3], hi: [f64; 3]) -> forma_core::PolyMesh {
+    let mut b = forma_core::primitives::make_box(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1);
+    b.translate(forma_core::math::Vec3::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0));
+    b
+}
+
+
+#[test]
+fn issue_190_edge_touching_union_is_exact() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    let a = grid_box([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+    let b = grid_box([0.5, 0.5, -0.5], [1.5, 1.5, 0.5]);
+    let u = boolean_op(&a, &b, BoolOp::Union, None, 2).unwrap();
+    let inv = forma_core::MeshInvariants::compute(&u);
+    assert!(inv.watertight, "{inv:?}");
+    assert_eq!(inv.components, 2, "two solids sharing an edge stay two solids");
+    assert!((inv.volume - 2.0).abs() < 1e-12, "no nudge leaks into the volume: {}", inv.volume);
+    let bb = u.aabb();
+    assert!((bb.max.x - 1.5).abs() < 1e-12 && (bb.max.y - 1.5).abs() < 1e-12 && (bb.max.z - 0.5).abs() < 1e-12, "{bb:?}");
+    assert!(!forma_core::boolean::has_overlapping_components(&u), "touching is not overlapping");
+}
+
+
+#[test]
+fn issue_190_vertex_touching_union_is_watertight() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    // From the issue: the third box touches the others only at one corner.
+    let a = grid_box([3.0, 0.5, 2.0], [4.5, 2.5, 4.0]);
+    let b = grid_box([2.0, 2.5, 0.5], [3.0, 4.5, 2.0]);
+    let c = grid_box([1.5, 0.5, 1.0], [3.5, 1.5, 3.0]);
+    let ab = boolean_op(&a, &b, BoolOp::Union, None, 2).unwrap();
+    let abc = boolean_op(&ab, &c, BoolOp::Union, None, 3).unwrap();
+    let inv = forma_core::MeshInvariants::compute(&abc);
+    assert!(inv.watertight && inv.non_manifold_verts == 0, "{inv:?}");
+    assert!((inv.volume - 12.5).abs() < 1e-12, "{}", inv.volume);
+}
+
+
+#[test]
+fn issue_190_seeded_grid_box_csg_matches_exact_volumes() {
+    use forma_core::boolean::{boolean_op, BoolOp};
+    let mut state: u64 = 0x190_190;
+    let mut rnd = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let mut failures = Vec::new();
+    for case in 0..200 {
+        let g = if case % 4 == 0 { 0.37 } else { 0.5 };
+        let n = 2 + rnd(4) as usize;
+        let boxes: Vec<([f64; 3], [f64; 3])> = (0..n)
+            .map(|_| {
+                let lo = [rnd(9) as f64, rnd(9) as f64, rnd(9) as f64];
+                let sz = [1.0 + rnd(4) as f64, 1.0 + rnd(4) as f64, 1.0 + rnd(4) as f64];
+                ([lo[0] * g, lo[1] * g, lo[2] * g], [(lo[0] + sz[0]) * g, (lo[1] + sz[1]) * g, (lo[2] + sz[2]) * g])
+            })
+            .collect();
+        let ops: Vec<BoolOp> = (1..n).map(|_| match rnd(4) { 0 | 1 => BoolOp::Union, 2 => BoolOp::Difference, _ => BoolOp::Intersect }).collect();
+        // Exact volume from the cell decomposition over all box coordinates.
+        let axis = |k: usize| {
+            let mut v: Vec<f64> = boxes.iter().flat_map(|b| [b.0[k], b.1[k]]).collect();
+            v.sort_by(f64::total_cmp);
+            v.dedup();
+            v
+        };
+        let (xs, ys, zs) = (axis(0), axis(1), axis(2));
+        let mut want = 0.0;
+        for i in 0..xs.len() - 1 { for j in 0..ys.len() - 1 { for l in 0..zs.len() - 1 {
+            let c = [(xs[i] + xs[i + 1]) / 2.0, (ys[j] + ys[j + 1]) / 2.0, (zs[l] + zs[l + 1]) / 2.0];
+            let inside = |b: &([f64; 3], [f64; 3])| (0..3).all(|a| b.0[a] < c[a] && c[a] < b.1[a]);
+            let mut s = inside(&boxes[0]);
+            for (b, op) in boxes[1..].iter().zip(&ops) {
+                let t = inside(b);
+                s = match op { BoolOp::Union => s || t, BoolOp::Difference => s && !t, BoolOp::Intersect => s && t };
+            }
+            if s { want += (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]) * (zs[l + 1] - zs[l]); }
+        }}}
+        let mut acc = grid_box(boxes[0].0, boxes[0].1);
+        let mut ok = true;
+        for (k, (b, op)) in boxes[1..].iter().zip(&ops).enumerate() {
+            match boolean_op(&acc, &grid_box(b.0, b.1), *op, None, k as u32 + 2) {
+                Ok(m) => acc = m,
+                Err(_) => { ok = false; break; }
+            }
+        }
+        let inv = forma_core::MeshInvariants::compute(&acc);
+        let got = if acc.faces.is_empty() { 0.0 } else { inv.volume };
+        let exact = (got - want).abs() <= 1e-9 * want.max(1.0);
+        if !ok || !exact || (!acc.faces.is_empty() && !inv.watertight) {
+            failures.push((case, got, want, inv.watertight));
+        }
+    }
+    assert!(failures.is_empty(), "{} of 200 cases wrong: {:?}", failures.len(), &failures[..failures.len().min(5)]);
+}

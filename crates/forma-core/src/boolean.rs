@@ -2933,7 +2933,22 @@ fn boolean_op_unchecked(
 
     let tag_str = b_name.map(|n| format!("bool:{n}"));
     let mut prep_a = PreparedCsgA::new(a_ref, b_ref);
-    let (res, bad0) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
+    let (mut res, mut bad0) = prep_a.run(b_ref, op, tag_str.as_deref(), op_id);
+    // Operands that only touch along an edge or at a point give an exact result whose solids share
+    // that edge or vertex. Separate them topologically (same coordinates, own vertex copies)
+    // instead of nudging the tool, which leaked ~1e-5 displacements into the output (#190).
+    if !res.faces.is_empty() {
+        if bad0 == 0 {
+            // Only vertex fans can change here; splitting them keeps every edge intact.
+            split_touching_solids(&mut res);
+        } else {
+            let mut split = res.clone();
+            if split_touching_solids(&mut split) && count_bad_or_unoriented_edges(&split) == 0 {
+                res = split;
+                bad0 = 0;
+            }
+        }
+    }
     if bad0 == 0 && !res.faces.is_empty() {
         return Ok(unnormalize(res));
     }
@@ -2992,6 +3007,176 @@ fn boolean_op_unchecked(
     }
 
     Ok(unnormalize(best))
+}
+
+/// Give solids that touch only along an edge or at a vertex their own copies of the shared
+/// vertices, so each is a closed 2-manifold. Edges used by more than two faces are resolved by
+/// sorting the faces around the edge and pairing each face with the next one across a solid
+/// wedge; vertices are then split per fan of faces connected through (paired) edges.
+///
+/// Returns `true` if the mesh changed. Returns `false` and leaves the mesh untouched when there
+/// is nothing to split or an edge cannot be paired (unbalanced orientation: real damage).
+pub(crate) fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
+    use std::collections::HashMap;
+    let nf = mesh.faces.len();
+    let nv = mesh.verts.len();
+    // Sorted undirected edge list: (lo, hi, face, forward = face walks lo -> hi).
+    let mut edges: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(nf * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for i in 0..n {
+            let (u, v) = (f.verts[i], f.verts[(i + 1) % n]);
+            if u != v {
+                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                edges.push((lo as u32, hi as u32, fi as u32, u < v));
+            }
+        }
+    }
+    edges.sort_unstable_by_key(|e| ((e.0 as u64) << 32 | e.1 as u64, e.2));
+
+    // Pairing across edges used by more than two faces: (lo, hi, face) -> partner face.
+    let mut nm_partner: HashMap<(u32, u32, u32), u32> = HashMap::new();
+    let mut i = 0;
+    while i < edges.len() {
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == edges[i].0 && edges[j].1 == edges[i].1 {
+            j += 1;
+        }
+        let run = &edges[i..j];
+        if run.len() > 2 {
+            let fwd = run.iter().filter(|e| e.3).count();
+            if run.len() % 2 != 0 || fwd * 2 != run.len() {
+                return false;
+            }
+            let (p0, p1) = (mesh.verts[run[0].0 as usize], mesh.verts[run[0].1 as usize]);
+            let d = (p1 - p0).normalized();
+            let e1 = if d.x.abs() < 0.9 { d.cross(Vec3::X).normalized() } else { d.cross(Vec3::Y).normalized() };
+            let e2 = d.cross(e1);
+            let mut around: Vec<(f64, u32, bool)> = run
+                .iter()
+                .map(|&(_, _, fi, _)| {
+                    let f = &mesh.faces[fi as usize];
+                    let mut c = Vec3::ZERO;
+                    for &v in &f.verts {
+                        c += mesh.verts[v];
+                    }
+                    let r = c / f.verts.len() as f64 - p0;
+                    let r = r - d * r.dot(d);
+                    let th = r.dot(e2).atan2(r.dot(e1));
+                    let t = e1 * (-th.sin()) + e2 * th.cos();
+                    // Outward normal facing against increasing angle: the solid lies ahead.
+                    (th, fi, mesh.face_normal(fi as usize).dot(t) < 0.0)
+                })
+                .collect();
+            around.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let m = around.len();
+            for k in 0..m {
+                if around[k].2 {
+                    let next = around[(k + 1) % m];
+                    if next.2 {
+                        return false;
+                    }
+                    nm_partner.insert((run[0].0, run[0].1, around[k].1), next.1);
+                    nm_partner.insert((run[0].0, run[0].1, next.1), around[k].1);
+                }
+            }
+            if run.iter().any(|e| !nm_partner.contains_key(&(e.0, e.1, e.2))) {
+                return false;
+            }
+        }
+        i = j;
+    }
+
+    // Per-vertex corner lists (face, previous vertex, next vertex) via counting sort.
+    let mut start = vec![0u32; nv + 1];
+    for f in &mesh.faces {
+        for &v in &f.verts {
+            start[v + 1] += 1;
+        }
+    }
+    for v in 0..nv {
+        start[v + 1] += start[v];
+    }
+    let mut fill = start.clone();
+    let mut corners: Vec<(u32, u32, u32)> = vec![(0, 0, 0); start[nv] as usize];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for k in 0..n {
+            let v = f.verts[k];
+            corners[fill[v] as usize] = (fi as u32, f.verts[(k + n - 1) % n] as u32, f.verts[(k + 1) % n] as u32);
+            fill[v] += 1;
+        }
+    }
+
+    // Faces at `v` are joined across edge (v, w) when they are the edge's two faces, or partners
+    // across a shared (multi-face) edge.
+    let joined = |v: u32, w: u32, fa: u32, fb: u32| -> bool {
+        let (lo, hi) = if v < w { (v, w) } else { (w, v) };
+        match nm_partner.get(&(lo, hi, fa)) {
+            Some(&p) => p == fb,
+            None => !nm_partner.contains_key(&(lo, hi, fb)),
+        }
+    };
+    let mut remap: Vec<(u32, u32, u32)> = Vec::new(); // (face, old vertex, new vertex)
+    let mut new_verts: Vec<Vec3> = Vec::new();
+    for v in 0..nv {
+        let cs = &corners[start[v] as usize..start[v + 1] as usize];
+        if cs.len() < 2 {
+            continue;
+        }
+        let mut parent: Vec<usize> = (0..cs.len()).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for a in 0..cs.len() {
+            for b in (a + 1)..cs.len() {
+                let (fa, pa, na) = cs[a];
+                let (fb, pb, nb) = cs[b];
+                // Shared edge (v, w): a walks v -> w and b walks w -> v, or the reverse.
+                let shared = if na == pb { Some(na) } else if pa == nb { Some(pa) } else { None };
+                if let Some(w) = shared {
+                    if joined(v as u32, w, fa, fb) {
+                        let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                        parent[ra] = rb;
+                    }
+                }
+            }
+        }
+        let mut roots: Vec<usize> = Vec::new();
+        for (a, corner) in cs.iter().enumerate() {
+            let r = find(&mut parent, a);
+            let pos = roots.iter().position(|&x| x == r).unwrap_or_else(|| {
+                roots.push(r);
+                roots.len() - 1
+            });
+            if pos > 0 {
+                let new_v = (nv + new_verts.len() + pos - 1) as u32;
+                remap.push((corner.0, v as u32, new_v));
+            }
+        }
+        for _ in 1..roots.len() {
+            new_verts.push(mesh.verts[v]);
+        }
+    }
+    if remap.is_empty() && nm_partner.is_empty() {
+        return false;
+    }
+    if remap.is_empty() {
+        return false; // multi-face edges whose vertices all stay joined: nothing to separate
+    }
+    mesh.verts.extend(new_verts);
+    for (fi, old, new) in remap {
+        for vi in mesh.faces[fi as usize].verts.iter_mut() {
+            if *vi == old as usize {
+                *vi = new as usize;
+            }
+        }
+    }
+    true
 }
 
 /// Apply a pairwise-disjoint group of tools in one batch, automatically falling back to
@@ -3247,6 +3432,13 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
         || (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0)
         || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0)
     {
+        return false;
+    }
+    // Two shells that merely touch along an edge or at a vertex (e.g. solids that a boolean
+    // separated at a shared edge, #190) meet only on triangle boundaries: neither triangle reaches
+    // both sides of the other's plane. A real crossing needs both to straddle.
+    let straddles = |dd: &[f64; 3]| dd.iter().any(|&x| x > plane_eps) && dd.iter().any(|&x| x < -plane_eps);
+    if !straddles(&da) && !straddles(&db) {
         return false;
     }
     let d = line_dir.normalized();
