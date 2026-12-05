@@ -182,3 +182,53 @@ fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
     let err = pipe_err("a = box(1, 1");
     assert!(err.contains("expected ')'") && err.contains("end of input"), "err={err}");
 }
+
+#[test]
+fn pipe_rejects_non_finite_numbers_where_they_are_written() {
+    // `1e999` overflows f64 to inf, and so does `deg()` of a huge value. Strict mode let that reach
+    // a material colour (a bare `inf` in the GLB JSON, which no loader can parse) and only caught it
+    // in vertices later, as an opaque `NaN=8` invariant failure.
+    for (src, needle) in [
+        ("x = 1e999", "line 1: non-finite number '1e999'"),
+        ("p = box(1,1,1) | color(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
+        ("p = box(1,1,1) | move(1e999, 0, 0)", "line 1: non-finite number '1e999'"),
+        ("p = box(1,1,1) | color(deg(1e308), 0, 0)", "deg: non-finite"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn compact_rejects_non_finite_numbers_and_shorthand_operands() {
+    // `inf`, `nan` and `1e999` all parse as f64, and `1/inf` used to become a silent 0.
+    for (src, needle) in [
+        ("new a box 1 1 1\nmov a inf 0 0", "line 2: non-finite number 'inf'"),
+        ("new a box 1 1 1\nmov a nan 0 0", "line 2: non-finite number 'nan'"),
+        ("new a box 1 1 1\nmov a 1e999 0 0", "line 2: non-finite number '1e999'"),
+        ("new a box 1 1 1\nmov a 1/inf 0 0", "line 2: non-finite number '1/inf'"),
+        ("new a box 1 1 1 @ 1/0 0 0", "line 1: non-finite number '1/0'"),
+        ("new a box 1 1 1 @ 0*inf 0 0", "line 1: non-finite number '0*inf'"),
+    ] {
+        let e = compact_err(src);
+        assert!(e.contains(needle), "{src:?} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn finite_numbers_still_parse_in_every_notation() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "p = box(1e0, 1.5e-1, 2E+0) | move(deg(1), 0, 0)").unwrap();
+    let inv = forma_core::MeshInvariants::compute(s.get_part("p").unwrap());
+    assert!((inv.volume - 0.3).abs() < 1e-9, "1 x 0.15 x 2 box, got vol={}", inv.volume);
+    assert!((inv.bbox_min[0] - 56.795_779_5).abs() < 1e-6, "moved by deg(1), got x={}", inv.bbox_min[0]);
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Compact, "new a box 1e0 2/4 3*0.5").unwrap();
+    let inv = forma_core::MeshInvariants::compute(s.get_part("a").unwrap());
+    assert!((inv.volume - 0.75).abs() < 1e-9, "1 x 0.5 x 1.5 box, got vol={}", inv.volume);
+}
