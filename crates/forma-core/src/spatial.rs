@@ -781,6 +781,10 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     // Use exact half-open [z, +inf) vertex classification so horizontal faces at exact z
     // do not double-count cross-section edges.
     let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    // Tolerances scale with the model so a 1 mm part in metres chains like a 1 m part (#186).
+    let scale = mesh.aabb().size().len().max(1e-300);
+    let min_seg = 1e-9 * scale;
+    let join_tol2 = (1e-7 * scale).powi(2);
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -811,7 +815,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
             }
             if k == 2 {
                 let len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
-                if len > 1e-9 {
+                if len > min_seg {
                     // Orient segment so interior of solid is to the LEFT (CCW outer, CW hole)
                     let n = (v[1] - v[0]).cross(v[2] - v[0]);
                     let seg_dx = pts[1].0 - pts[0].0;
@@ -856,7 +860,6 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     // Count connected closed loops via endpoint adjacency
     let mut used = vec![false; segs.len()];
     let mut loops = 0usize;
-    let tol2 = 1e-8;
     for start in 0..segs.len() {
         if used[start] {
             continue;
@@ -866,11 +869,11 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
         let mut cur = segs[start].1;
         let origin = segs[start].0;
         for _ in 0..segs.len() {
-            if (cur.0 - origin.0).powi(2) + (cur.1 - origin.1).powi(2) < tol2 {
+            if (cur.0 - origin.0).powi(2) + (cur.1 - origin.1).powi(2) < join_tol2 {
                 break;
             }
             let mut next_idx = None;
-            let mut best_d2 = 1e-4;
+            let mut best_d2 = join_tol2;
             for j in 0..segs.len() {
                 if used[j] {
                     continue;
