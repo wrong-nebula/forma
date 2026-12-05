@@ -37,6 +37,7 @@ enum Tok {
     Plus,
     Minus,
     Star,
+    Percent,
     Slash,
     Newline,
     Eof,
@@ -58,6 +59,7 @@ impl Tok {
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
+            Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
@@ -128,6 +130,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '-' => { out.push((Tok::Minus, line)); i += 1; }
             '*' => { out.push((Tok::Star, line)); i += 1; }
             '/' => { out.push((Tok::Slash, line)); i += 1; }
+            '%' => { out.push((Tok::Percent, line)); i += 1; }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
             '"' | '\'' => {
                 let q = c;
@@ -304,6 +307,54 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     }
 }
 
+/// A result of `-0.0` becomes `0.0`, so it never prints or exports as `-0`.
+fn no_negative_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
+fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
+    Ok(Val::Num(no_negative_zero(check_finite(v, ctx)?)))
+}
+
+/// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
+fn floored_rem(a: f64, b: f64) -> Option<f64> {
+    if b == 0.0 {
+        return None;
+    }
+    let r = a % b;
+    let r = if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r };
+    Some(no_negative_zero(r))
+}
+
+/// SplitMix64 finaliser: every input bit affects every output bit.
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// A `rand` argument must be a whole number within 2^32. Platform maths (`sin`, `cos`, `atan2`, `pow`)
+/// can differ in the last bit between native and WASM; below 2^32 that cannot turn one whole number into
+/// another, so such a value passed straight in fails on at least one target (from 2^52 up every double is
+/// whole). A whole number computed from it (`round`, a subtraction) can still differ between targets.
+/// The message leaves the value out: the targets print it with different digits.
+fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
+    if v.fract() == 0.0 && v.abs() <= 4_294_967_296.0 {
+        Ok(v)
+    } else {
+        Err(format!("{ctx}: {arg} must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed"))
+    }
+}
+
+/// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
+/// so the same arguments give the same number on every run and platform, whatever the call order.
+fn seeded_rand(i: f64, seed: f64) -> f64 {
+    let h = mix64(no_negative_zero(i).to_bits() ^ mix64(no_negative_zero(seed).to_bits()));
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
@@ -365,6 +416,9 @@ fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
         "atan2" => 2,
+        "floor" | "ceil" | "round" => 1,
+        "pow" | "rand" => 2,
+        "clamp" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -431,7 +485,7 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -507,6 +561,11 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
         "atan2" => &["y", "x"],
+        "floor" | "ceil" | "round" => &["x"],
+        "min" | "max" => &[],
+        "clamp" => &["x", "lo", "hi"],
+        "pow" => &["base", "exp"],
+        "rand" => &["i", "seed"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -916,14 +975,18 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash) {
+        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = match op {
+                Tok::Star => a * b,
+                Tok::Slash => a / b,
+                _ => floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+            };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
@@ -1374,6 +1437,46 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(get_num(0, "x", None)?.to_degrees())),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "floor" | "ceil" | "round" => {
+                let x = get_num(0, "x", None)?;
+                let r = match name {
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
+                    _ => x.round(),
+                };
+                return finite_result(r, &ctx);
+            }
+            "min" | "max" => {
+                if pos.len() < 2 {
+                    return Err(format!("{ctx}: takes at least 2 positional arguments, got {}", pos.len()));
+                }
+                let mut acc = if name == "min" { f64::INFINITY } else { f64::NEG_INFINITY };
+                for v in &pos {
+                    let x = v.as_num(&ctx)?;
+                    acc = if name == "min" { acc.min(x) } else { acc.max(x) };
+                }
+                return finite_result(acc, &ctx);
+            }
+            "clamp" => {
+                let x = get_num(0, "x", None)?;
+                let lo = get_num(1, "lo", None)?;
+                let hi = get_num(2, "hi", None)?;
+                if lo > hi {
+                    return Err(format!("{ctx}: lo ({lo}) must not be greater than hi ({hi})"));
+                }
+                // max/min rather than f64::clamp, which panics on a NaN bound.
+                return finite_result(x.max(lo).min(hi), &ctx);
+            }
+            "pow" => {
+                let base = get_num(0, "base", None)?;
+                let exp = get_num(1, "exp", None)?;
+                return finite_result(base.powf(exp), &ctx);
+            }
+            "rand" => {
+                let i = rand_arg(get_num(0, "i", None)?, "i", &ctx)?;
+                let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
+                return Ok(Val::Num(seeded_rand(i, seed)));
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;

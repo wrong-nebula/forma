@@ -244,6 +244,26 @@ section(flange, 0.0)
   }
   assert.equal(syntaxErrCode, 1, "syntax error must exit with code 1");
 
+  // pow's last bit can differ between native and WASM, so rand rejects such a value instead of moving
+  // the part: 2^1.5 is not whole, and 3^33.2 is whole on both targets but a different number and beyond 2^32.
+  // crates/forma-lang/tests/expression_maths.rs pins the same text on native.
+  for (const expr of ["pow(2,1.5)", "pow(3,33.2)"]) {
+    let randErr = "";
+    try {
+      execFileSync(process.execPath, [cli, "eval", "--strict", "-"], {
+        input: `_p = box(0.05,0.05,0.05)\ninst(_p, at=[(rand(${expr}),0,0)], name="sample")\n`,
+        stdio: "pipe",
+      });
+    } catch (err) {
+      randErr = String(err.stderr);
+    }
+    assert.equal(
+      randErr.trim(),
+      "ERR: line 2: rand(): i must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed",
+      `rand(${expr}) must fail the same way on every target`
+    );
+  }
+
   // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
   const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
   const singlePng = join(tmp, "single.png");

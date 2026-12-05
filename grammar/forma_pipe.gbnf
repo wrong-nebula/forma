@@ -10,7 +10,7 @@ expr       ::= add-expr (ws-nl "|" ws pipe-call)*
 pipe-call  ::= pipe-op "(" ws-nl arg-list? ws-nl ")"
 
 add-expr   ::= mul-expr (ws ("+" | "-") ws mul-expr)*
-mul-expr   ::= unary-expr (ws ("*" | "/") ws unary-expr)*
+mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*
 unary-expr ::= ("+" | "-") ws unary-expr | atom
 
 atom       ::= call
