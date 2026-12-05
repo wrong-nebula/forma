@@ -3034,11 +3034,167 @@ pub fn boolean_batch(
     b_name: Option<&str>,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    let refs: Vec<&PolyMesh> = tools.iter().collect();
+    if refs.len() >= TILE_MIN_TOOLS && op != BoolOp::Intersect {
+        if let Some(m) = boolean_batch_tiled(a, &refs, op, b_name, op_id, 0) {
+            return Ok(m);
+        }
+    }
+    boolean_batch_refs(a, &refs, op, b_name, op_id)
+}
+
+/// Below this many tools the plain batched path is already fast.
+const TILE_MIN_TOOLS: usize = 24;
+/// Tile until each piece carries at most this many tools.
+const TILE_LEAF_TOOLS: usize = 16;
+/// Tag `bisect_mesh` puts on its planar caps.
+const BISECT_CAP_TAG: &str = "bisect_cap";
+
+/// Internal tag for the temporary caps of tiling level `depth`; removed when the tiles rejoin.
+fn tile_cap_tag(depth: u32) -> String {
+    format!("__forma_tile_cap_{depth}")
+}
+
+/// #193: many disjoint tools on one target cost one full-mesh boolean pass per small group, so the
+/// total grew roughly with tools x mesh size. Split the target with an axis plane that passes
+/// between the tools (touching none), solve each half with only its own tools, and weld the halves
+/// back along the cut. Each level touches every face about once, so the cost stays near-linear.
+///
+/// Returns `None` whenever a split is not clean (no gap between tools, a bisect fails, or the rejoined
+/// mesh is not watertight with the summed volume); the caller then runs the unsplit path.
+fn boolean_batch_tiled(
+    a: &PolyMesh,
+    tools: &[&PolyMesh],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+    depth: u32,
+) -> Option<PolyMesh> {
+    if tools.len() <= TILE_LEAF_TOOLS || depth > 24 {
+        return boolean_batch_refs(a, tools, op, b_name, op_id).ok();
+    }
+    let a_bb = a.aabb();
+    let scale = a_bb.size().len().max(1e-9);
+    let margin = 1e-5 * scale;
+    let bbs: Vec<Aabb> = tools.iter().map(|t| t.aabb()).collect();
+
+    // Find an axis plane with a clear gap between tool boxes, as close to the median as possible,
+    // that actually crosses the target (otherwise splitting gains nothing).
+    let mut best: Option<(usize, f64, f64)> = None; // (axis, coordinate, balance score)
+    for axis in 0..3 {
+        let get = |v: Vec3| match axis {
+            0 => v.x,
+            1 => v.y,
+            _ => v.z,
+        };
+        let mut order: Vec<usize> = (0..tools.len()).collect();
+        order.sort_by(|&i, &j| get(bbs[i].center()).total_cmp(&get(bbs[j].center())));
+        let n = order.len();
+        // prefix max of upper bounds, suffix min of lower bounds
+        let mut pre_max = vec![f64::NEG_INFINITY; n];
+        let mut m = f64::NEG_INFINITY;
+        for (k, &i) in order.iter().enumerate() {
+            m = m.max(get(bbs[i].max));
+            pre_max[k] = m;
+        }
+        let mut suf_min = vec![f64::INFINITY; n + 1];
+        let mut mm = f64::INFINITY;
+        for k in (0..n).rev() {
+            mm = mm.min(get(bbs[order[k]].min));
+            suf_min[k] = mm;
+        }
+        for k in 1..n {
+            let (lo, hi) = (pre_max[k - 1], suf_min[k]);
+            if hi - lo <= 2.0 * margin {
+                continue;
+            }
+            let c = 0.5 * (lo + hi);
+            if c <= get(a_bb.min) + margin || c >= get(a_bb.max) - margin {
+                continue;
+            }
+            let balance = (k as f64 / n as f64 - 0.5).abs();
+            if best.is_none_or(|b| balance < b.2) {
+                best = Some((axis, c, balance));
+            }
+        }
+    }
+    let (axis, c, balance) = best?;
+    if balance > 0.4 {
+        return None;
+    }
+    let normal = match axis {
+        0 => Vec3::X,
+        1 => Vec3::Y,
+        _ => Vec3::Z,
+    };
+    let low = crate::remesh::bisect_mesh(a, normal, c, false, op_id);
+    let high = crate::remesh::bisect_mesh(a, normal, c, true, op_id);
+    let (mut low, mut high) = (low.ok()?, high.ok()?);
+    // Re-tag this level's new caps (on the plane) so they never mix with user or other-level faces.
+    let cap_tag = tile_cap_tag(depth);
+    let eps = 1e-7 * scale.max(1.0);
+    for m in [&mut low, &mut high] {
+        let verts = &m.verts;
+        for f in &mut m.faces {
+            if f.tags.iter().any(|t| t == BISECT_CAP_TAG)
+                && f.verts.iter().all(|&v| (verts[v].dot(normal) - c).abs() <= eps)
+            {
+                f.tags.retain(|t| t != BISECT_CAP_TAG);
+                f.tags.push(cap_tag.clone());
+            }
+        }
+    }
+    let (tl, th): (Vec<&PolyMesh>, Vec<&PolyMesh>) =
+        tools.iter().copied().partition(|t| t.aabb().center().dot(normal) < c);
+    let low_r = boolean_batch_tiled(&low, &tl, op, b_name, op_id, depth + 1)?;
+    let high_r = boolean_batch_tiled(&high, &th, op, b_name, op_id, depth + 1)?;
+    rejoin_tiles(&low_r, &high_r, normal, c, scale, &cap_tag)
+}
+
+/// Remove the temporary caps on plane `normal · x = c` from both tiles and weld them together.
+fn rejoin_tiles(low: &PolyMesh, high: &PolyMesh, normal: Vec3, c: f64, scale: f64, cap_tag: &str) -> Option<PolyMesh> {
+    let on_plane_eps = 1e-7 * scale.max(1.0);
+    let strip = |m: &PolyMesh| -> PolyMesh {
+        let mut out = m.clone();
+        out.faces.retain(|f| {
+            let is_cap = f.tags.iter().any(|t| t == cap_tag)
+                && f.verts.iter().all(|&v| (m.verts[v].dot(normal) - c).abs() <= on_plane_eps);
+            !is_cap
+        });
+        out
+    };
+    let mut joined = strip(low);
+    let hi = strip(high);
+    joined.append_mesh(&hi);
+    joined.weld_and_clean(1e-9 * scale.max(1.0));
+    joined.compact_unused_verts();
+    if count_bad_or_unoriented_edges(&joined) > 0 {
+        // The two sides may have split the seam at different points: insert the missing
+        // vertices into the long edges (T-junctions), then drop any doubled faces.
+        eliminate_t_junctions(&mut joined, 1e-9 * scale.max(1.0));
+        cancel_opposing_and_dup_tris(&mut joined);
+        joined.compact_unused_verts();
+    }
+    let inv = crate::invariants::MeshInvariants::compute(&joined);
+    let want = crate::invariants::MeshInvariants::compute(low).volume + crate::invariants::MeshInvariants::compute(high).volume;
+    let vol_ok = (inv.volume - want).abs() <= 1e-7 * want.abs().max(1e-12) + 1e-12;
+    let no_caps_left = !joined.faces.iter().any(|f| f.tags.iter().any(|t| t == cap_tag));
+    (inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && vol_ok && no_caps_left).then_some(joined)
+}
+
+/// Batched boolean over borrowed tools (the unsplit path).
+fn boolean_batch_refs(
+    a: &PolyMesh,
+    tools: &[&PolyMesh],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if tools.is_empty() {
         return Ok(a.clone());
     }
     if tools.len() == 1 {
-        return boolean_op(a, &tools[0], op, b_name, op_id);
+        return boolean_op(a, tools[0], op, b_name, op_id);
     }
     if op == BoolOp::Intersect {
         let mut acc = a.clone();
@@ -3061,7 +3217,7 @@ pub fn boolean_batch(
             continue;
         }
         used[i] = true;
-        let mut group: Vec<&PolyMesh> = vec![&tools[i]];
+        let mut group: Vec<&PolyMesh> = vec![tools[i]];
         let mut group_faces = tools[i].faces.len();
         let mut batch_bbs = vec![bbs[i]];
         let mut group_bb = bbs[i];
@@ -3082,7 +3238,7 @@ pub fn boolean_batch(
                 if next_min < 0.04 * next_bb.size().len() {
                     continue;
                 }
-                group.push(&tools[j]);
+                group.push(tools[j]);
                 group_faces += tools[j].faces.len();
                 batch_bbs.push(bbs[j]);
                 group_bb = next_bb;
@@ -3798,6 +3954,51 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn issue_193_tiled_batch_matches_unsplit_result() {
+        use crate::primitives::{make_box, make_cylinder};
+        let n = 8usize; // 64 holes: above TILE_MIN_TOOLS, so the tiled path runs
+        let plate = make_box(n as f64, n as f64, 1.0, 1);
+        let tools: Vec<PolyMesh> = (0..n * n)
+            .map(|k| {
+                let mut c = make_cylinder(0.3, 2.0, 24, 2);
+                c.translate(Vec3::new((k / n) as f64 - n as f64 / 2.0 + 0.5, (k % n) as f64 - n as f64 / 2.0 + 0.5, 0.0));
+                c
+            })
+            .collect();
+        let refs: Vec<&PolyMesh> = tools.iter().collect();
+        let tiled = boolean_batch_tiled(&plate, &refs, BoolOp::Difference, None, 3, 0).expect("tiling applies");
+        let plain = boolean_batch_refs(&plate, &refs, BoolOp::Difference, None, 3).unwrap();
+        let (it, ip) = (crate::invariants::MeshInvariants::compute(&tiled), crate::invariants::MeshInvariants::compute(&plain));
+        assert!(it.watertight && it.non_manifold_edges == 0, "{it:?}");
+        assert_eq!(it.genus, (n * n) as i64);
+        assert!((it.volume - ip.volume).abs() < 1e-9 * ip.volume, "{} vs {}", it.volume, ip.volume);
+        // No temporary cap faces may survive.
+        assert!(!tiled.faces.iter().any(|f| f.tags.iter().any(|t| t.starts_with("__forma_tile_cap"))));
+        // Public entry point uses the tiled path and returns the same solid.
+        let public = boolean_batch(&plate, &tools, BoolOp::Difference, None, 3).unwrap();
+        assert!((crate::invariants::MeshInvariants::compute(&public).volume - ip.volume).abs() < 1e-9 * ip.volume);
+    }
+
+    #[test]
+    fn tiling_declines_when_tools_leave_no_gap() {
+        use crate::primitives::make_box;
+        // A row of overlapping bars: no axis plane passes between them.
+        let plate = make_box(40.0, 4.0, 1.0, 1);
+        let tools: Vec<PolyMesh> = (0..30)
+            .map(|k| {
+                let mut b = make_box(3.0, 1.0, 2.0, 2);
+                b.translate(Vec3::new(k as f64 - 15.0, 0.0, 0.0));
+                b
+            })
+            .collect();
+        let refs: Vec<&PolyMesh> = tools.iter().collect();
+        assert!(boolean_batch_tiled(&plate, &refs, BoolOp::Difference, None, 3, 0).is_none());
+        // ...and the public path still produces a valid result through the unsplit route.
+        let m = boolean_batch(&plate, &tools, BoolOp::Difference, None, 3).unwrap();
+        assert!(crate::invariants::MeshInvariants::compute(&m).watertight);
+    }
     use super::*;
 
     #[test]
