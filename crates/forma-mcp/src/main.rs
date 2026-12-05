@@ -198,6 +198,16 @@ fn collect_export_paths(args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn png_dimensions(bytes: &[u8], fallback: usize) -> (u32, u32) {
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w, h);
+    }
+    let f = u32::try_from(fallback).unwrap_or(u32::MAX);
+    (f, f)
+}
+
 fn export_single_path(
     scene: &mut Scene,
     p: &str,
@@ -228,8 +238,9 @@ fn export_single_path(
                 })
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_rendered();
+            let (w, h) = png_dimensions(&bytes, size);
             let msg = format!(
-                "OK rendered {size}x{size} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
+                "OK rendered {w}x{h} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
                 scene.part_names().len(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -268,8 +279,9 @@ fn export_single_path(
             })
             .map_err(|e| format!("ERR: {e}"))?;
         scene.mark_rendered();
+        let (w, h) = png_dimensions(&bytes, size);
         let msg = format!(
-            "OK rendered {size}x{size} {view} preview '{p}' [{:.2}ms]",
+            "OK rendered {w}x{h} {view} preview '{p}' [{:.2}ms]",
             t0.elapsed().as_secs_f64() * 1000.0
         );
         Ok((msg, Some(bytes)))
@@ -1307,12 +1319,61 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         );
         assert!(partial.is_error, "{}", partial.text);
         assert!(ok_png.exists());
+        let ok_png_bytes = std::fs::read(&ok_png).unwrap();
+        assert_eq!(png_dimensions(&ok_png_bytes, 0), (128, 128));
+        assert!(partial.text.contains("OK rendered 128x128 scene "), "{}", partial.text);
         assert!(partial.text.contains("- extra:"), "obs.text should be preserved:\n{}", partial.text);
         assert!(
             partial.text.contains(&format!("failed after eval succeeded (scene at r{})", scene.revision())),
             "{}",
             partial.text
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_render_clamped_size_reports_actual_png_dimensions() {
+        let tmp_dir = std::env::temp_dir().join(format!("forma-mcp-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut scene = Scene::new();
+        let scene_png = tmp_dir.join("scene.png");
+        let eval_res = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "plate = box(26, 9, 4, z0=0)",
+                "strict": true,
+                "out": [scene_png.to_str().unwrap()],
+                "scene": true,
+                "view": "top",
+                "size": 96
+            }),
+        );
+        assert!(!eval_res.is_error, "{}", eval_res.text);
+        assert!(eval_res.text.contains("OK rendered 128x128 scene top preview"), "{}", eval_res.text);
+        assert!(!eval_res.text.contains("96x96"), "{}", eval_res.text);
+        let scene_bytes = std::fs::read(&scene_png).unwrap();
+        assert_eq!(png_dimensions(&scene_bytes, 0), (128, 128));
+
+        let part_png = tmp_dir.join("part.png");
+        let part_res = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({
+                "path": part_png.to_str().unwrap(),
+                "part": "plate",
+                "view": "top",
+                "size": 96
+            }),
+        );
+        assert!(!part_res.is_error, "{}", part_res.text);
+        assert!(part_res.text.contains("OK rendered 128x128 top preview"), "{}", part_res.text);
+        assert!(!part_res.text.contains("96x96"), "{}", part_res.text);
+        let part_bytes = std::fs::read(&part_png).unwrap();
+        assert_eq!(png_dimensions(&part_bytes, 0), (128, 128));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

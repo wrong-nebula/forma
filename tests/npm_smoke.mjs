@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -303,6 +303,11 @@ section(flange, 0.0)
   const mcpSceneGlb = join(tmp, "mcp-scene.glb");
   const mcpPng = join(tmp, "nested", "mcp.png");
   const mcpIsoPng = join(tmp, "mcp-iso.png");
+  const mcpClampedPng = join(tmp, "mcp-clamped.png");
+  const mcpFailGlb = join(tmp, "mcp-fail.glb");
+  const mcpFailDirPng = join(tmp, "obstruction.png");
+  mkdirSync(mcpFailDirPng, { recursive: true });
+  const mcpRecoveredPng = join(tmp, "mcp-recovered.png");
   const mcpSvg = join(tmp, "mcp-scene.svg");
   const mcpLog = join(tmp, "mcp-session.jsonl");
   const requests = [
@@ -333,6 +338,14 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2,2,2, at=(0.5,0,0))" } } },
     { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "eval", arguments: { code: "bad = box(1,1,1) | solidify()" } } },
     { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "eval", arguments: { code: "extra = box(1,1,1, at=(12,0,0))", out: [join(tmp, "bad.xyz")], scene: true } } },
+    // Issue #171: clamped request size (96 < 128) must report actual 128x128 dimensions in scene & single-part previews
+    { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "export", arguments: { paths: [mcpClampedPng], scene: true, view: "top", size: 96 } } },
+    // Issue #168: failed PNG write (directory EISDIR) after a scene edit must leave render stale in both inspect modes
+    { jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "eval", arguments: { code: "extra = box(2,1,1, at=(12,0,0))", out: [mcpFailGlb, mcpFailDirPng], size: 96, view: "top" } } },
+    { jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "inspect", arguments: {} } },
+    { jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "inspect", arguments: { part: "extra" } } },
+    { jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "export", arguments: { paths: [mcpRecoveredPng], part: "extra", size: 96, view: "top" } } },
+    { jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "inspect", arguments: {} } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", mcpLog], {
@@ -351,7 +364,7 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 12);
+  assert.equal(mcpResponses.length, 18);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
   for (let i = 2; i <= 9; i++) {
@@ -399,10 +412,39 @@ section(flange, 0.0)
   assert.ok(partialText.includes("- extra:") && partialText.includes("failed after eval succeeded (scene at r"), partialText);
   // Verify JSONL session journal
   const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.equal(journal.length, 10);
+  assert.equal(journal.length, 16);
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
+
+  // Verify #171 clamped scene preview reports 128x128 matching PNG IHDR
+  assert.equal(mcpResponses[12].result.isError, false);
+  const clampedText = mcpResponses[12].result.content[0].text;
+  assert.ok(clampedText.includes("OK rendered 128x128 scene top preview"), clampedText);
+  assert.ok(!clampedText.includes("96x96"), clampedText);
+  const clampedPngBytes = readFileSync(mcpClampedPng);
+  assert.equal(clampedPngBytes.readUInt32BE(16), 128);
+  assert.equal(clampedPngBytes.readUInt32BE(20), 128);
+
+  // Verify #168 failed PNG write leaves render stale in both inspect() and inspect(part)
+  assert.equal(mcpResponses[13].result.isError, true);
+  assert.ok(statSync(mcpFailGlb).size > 200);
+  const staleGeneral = mcpResponses[14].result.content[0].text;
+  const stalePart = mcpResponses[15].result.content[0].text;
+  assert.ok(staleGeneral.includes("render=r4(stale) export=r5(ok)"), staleGeneral);
+  assert.ok(stalePart.includes("render=r4(stale) export=r5(ok)"), stalePart);
+
+  // Successful retry updates render to r5(ok) and also reports clamped 128x128 dimensions
+  assert.equal(mcpResponses[16].result.isError, false);
+  const recoveredText = mcpResponses[16].result.content[0].text;
+  assert.ok(recoveredText.includes("OK rendered 128x128 top preview"), recoveredText);
+  assert.ok(!recoveredText.includes("96x96"), recoveredText);
+  const recoveredPngBytes = readFileSync(mcpRecoveredPng);
+  assert.equal(recoveredPngBytes.readUInt32BE(16), 128);
+  assert.equal(recoveredPngBytes.readUInt32BE(20), 128);
+  const afterRetry = mcpResponses[17].result.content[0].text;
+  assert.ok(afterRetry.includes("render=r5(ok) export=r5(ok)"), afterRetry);
+
   console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

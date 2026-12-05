@@ -199,16 +199,20 @@ export class FormaSession {
   lint(opts?: { includeRawBox?: boolean }): FormaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
+  /** Record that the current scene revision has been rendered. */
+  markRendered(): void;
+  /** Record that the current scene revision has been exported. */
+  markExported(): void;
   /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png` bytes. */
-  exportBytes(format: FormaExportFormat, opts?: { part?: string; size?: number; view?: FormaRenderView | string }): Uint8Array;
+  exportBytes(format: FormaExportFormat, opts?: { part?: string; size?: number; view?: FormaRenderView | string; markSync?: boolean }): Uint8Array;
   /** Export all named scene parts as bytes (`.glb` default; also `.obj`, `.3mf`, `.stl`, `.step`, `.svg`, `.png`). */
-  exportSceneBytes(format?: FormaExportFormat): Uint8Array;
+  exportSceneBytes(format?: FormaExportFormat, opts?: { markSync?: boolean }): Uint8Array;
   /** Render a studio PNG preview (`quad|front|back|right|left|top|iso`) of all named scene parts combined. */
   exportScenePngBytes(size?: number, view?: FormaView | string): Uint8Array;
   /** Render a named view (`quad|front|back|right|left|top|iso`) PNG for a part or the full scene. */
-  exportViewPngBytes(opts?: { part?: string; size?: number; view?: FormaView | string; scene?: boolean }): Uint8Array;
+  exportViewPngBytes(opts?: { part?: string; size?: number; view?: FormaView | string; scene?: boolean; markSync?: boolean }): Uint8Array;
   /** Render a 1200x900 dimensioned SVG blueprint of all named scene parts combined. */
-  exportSceneSvg(): string;
+  exportSceneSvg(opts?: { markSync?: boolean }): string;
   /** Compute topological & spatial invariants for the current or named part. */
   invariants(part?: string): FormaInvariants;
   /** Compile (lazily cached) geometric features (planes, bores/bosses, symmetry, wall thickness). */

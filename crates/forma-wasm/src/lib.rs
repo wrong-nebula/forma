@@ -452,6 +452,129 @@ pub unsafe extern "C" fn forma_session_tx(
 ///
 /// When non-zero, `ext_ptr`/`ext_len` and `part_ptr`/`part_len` must be valid for reads of
 /// their respective byte lengths.
+fn export_part_impl(
+    id: u32,
+    ext: &str,
+    part_opt: Option<&str>,
+    size: u32,
+    mark_sync: bool,
+) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let is_png = ext == "png";
+        let bytes_res = match ext {
+            "png" => {
+                let sz = if size == 0 { 512 } else { size as usize };
+                forma_core::render::render_quad_png_bytes(&mesh, sz)
+            }
+            "svg" => {
+                let title = part_opt.unwrap_or("FORMA PART");
+                forma_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
+                    .map(String::into_bytes)
+            }
+            other => scene.export_mesh_bytes(&mesh, other),
+        };
+        match bytes_res {
+            Ok(bytes) => {
+                if mark_sync {
+                    if is_png {
+                        scene.mark_rendered();
+                    } else {
+                        scene.mark_exported();
+                    }
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e),
+        }
+    })
+}
+
+fn export_scene_format_impl(id: u32, ext: &str, mark_sync: bool) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let is_png = ext == "png";
+        match scene.export_scene_bytes(ext) {
+            Ok(bytes) => {
+                if mark_sync {
+                    if is_png {
+                        scene.mark_rendered();
+                    } else {
+                        scene.mark_exported();
+                    }
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+fn export_view_png_impl(
+    id: u32,
+    part_opt: Option<&str>,
+    size: u32,
+    view: &str,
+    is_scene: bool,
+    mark_sync: bool,
+) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let sz = if size == 0 { 512 } else { size as usize };
+        let res = if is_scene {
+            scene.render_preview_scene_view_bytes(sz, view)
+        } else {
+            scene.render_preview_view_bytes(part_opt, sz, view)
+        };
+        match res {
+            Ok(bytes) => {
+                if mark_sync {
+                    scene.mark_rendered();
+                }
+                s.set_ok_bytes(bytes)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+fn export_scene_svg_impl(id: u32, mark_sync: bool) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.export_blueprint_svg_scene_string() {
+            Ok(svg) => {
+                if mark_sync {
+                    scene.mark_exported();
+                }
+                s.set_ok_str(svg)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Export bytes for `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png`.
+///
+/// # Safety
+///
+/// When non-zero, `ext_ptr`/`ext_len` and `part_ptr`/`part_len` must be valid for reads of
+/// their respective byte lengths.
 #[no_mangle]
 pub unsafe extern "C" fn forma_session_export(
     id: u32,
@@ -472,58 +595,42 @@ pub unsafe extern "C" fn forma_session_export(
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
-    STATE.with(|st| {
-        let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
-            return s.set_err(format!("invalid session id {id}"));
-        };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
-            Err(e) => return s.set_err(e.to_string()),
-        };
-        let is_png = ext == "png";
-        let bytes_res = match ext.as_str() {
-            "png" => {
-                let sz = if size == 0 { 512 } else { size as usize };
-                forma_core::render::render_quad_png_bytes(&mesh, sz)
-            }
-            "svg" => {
-                let title = part_opt.as_deref().unwrap_or("FORMA PART");
-                forma_core::render::render_blueprint_svg_string_with_unit(&mesh, title, scene.unit)
-                    .map(|svg| svg.into_bytes())
-            }
-            other => scene.export_mesh_bytes(&mesh, other),
-        };
-        match bytes_res {
-            Ok(bytes) => {
-                if is_png {
-                    scene.mark_rendered();
-                } else {
-                    scene.mark_exported();
-                }
-                s.set_ok_bytes(bytes)
-            }
-            Err(e) => s.set_err(e),
-        }
-    })
+    export_part_impl(id, &ext, part_opt.as_deref(), size, true)
+}
+
+/// Export part bytes without mutating render/export sync revision until the caller commits it.
+///
+/// # Safety
+///
+/// When non-zero, `ext_ptr`/`ext_len` and `part_ptr`/`part_len` must be valid for reads of
+/// their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn forma_session_export_raw(
+    id: u32,
+    ext_ptr: *const u8,
+    ext_len: usize,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
+    let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
+        Ok(s) => s.trim_start_matches('.').to_lowercase(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    export_part_impl(id, &ext, part_opt.as_deref(), size, false)
 }
 
 /// Export all named scene parts as a multi-node binary glTF 2.0 (`.glb`) scene graph.
 #[no_mangle]
 pub extern "C" fn forma_session_export_scene(id: u32) -> u32 {
-    STATE.with(|st| {
-        let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
-            return s.set_err(format!("invalid session id {id}"));
-        };
-        match scene.export_scene_glb_bytes(true) {
-            Ok(bytes) => {
-                scene.mark_exported();
-                s.set_ok_bytes(bytes)
-            }
-            Err(e) => s.set_err(e.to_string()),
-        }
-    })
+    export_scene_format_impl(id, "glb", true)
 }
 
 /// Export all named scene parts in the requested format (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
@@ -542,24 +649,26 @@ pub unsafe extern "C" fn forma_session_export_scene_format(
         Ok(s) => s.trim().trim_start_matches('.').to_lowercase(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
-    STATE.with(|st| {
-        let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
-            return s.set_err(format!("invalid session id {id}"));
-        };
-        let is_png = ext == "png";
-        match scene.export_scene_bytes(&ext) {
-            Ok(bytes) => {
-                if is_png {
-                    scene.mark_rendered();
-                } else {
-                    scene.mark_exported();
-                }
-                s.set_ok_bytes(bytes)
-            }
-            Err(e) => s.set_err(e.to_string()),
-        }
-    })
+    export_scene_format_impl(id, &ext, true)
+}
+
+/// Export all named scene parts without mutating render/export sync revision until committed.
+///
+/// # Safety
+///
+/// When `ext_len > 0`, `ext_ptr` must be valid for reads of `ext_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn forma_session_export_scene_format_raw(
+    id: u32,
+    ext_ptr: *const u8,
+    ext_len: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
+    let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
+        Ok(s) => s.trim().trim_start_matches('.').to_lowercase(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    export_scene_format_impl(id, &ext, false)
 }
 
 /// Render a named view (`quad|front|back|right|left|top|iso`) of a part directly to PNG bytes.
@@ -653,25 +762,38 @@ pub unsafe extern "C" fn forma_session_export_view_png(
         Ok(_) => "quad".to_string(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
-    STATE.with(|st| {
-        let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
-            return s.set_err(format!("invalid session id {id}"));
-        };
-        let sz = if size == 0 { 512 } else { size as usize };
-        let res = if is_scene != 0 {
-            scene.render_preview_scene_view_bytes(sz, &view)
-        } else {
-            scene.render_preview_view_bytes(part_opt.as_deref(), sz, &view)
-        };
-        match res {
-            Ok(bytes) => {
-                scene.mark_rendered();
-                s.set_ok_bytes(bytes)
-            }
-            Err(e) => s.set_err(e.to_string()),
-        }
-    })
+    export_view_png_impl(id, part_opt.as_deref(), size, &view, is_scene != 0, true)
+}
+
+/// Render a named view PNG without mutating render sync revision until the caller commits it.
+///
+/// # Safety
+///
+/// When non-zero, `part_ptr`/`part_len` and `view_ptr`/`view_len` must be valid for reads of
+/// their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn forma_session_export_view_png_raw(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+    is_scene: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for `view_ptr`/`view_len`.
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "quad".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    export_view_png_impl(id, part_opt.as_deref(), size, &view, is_scene != 0, false)
 }
 
 /// Render a named view (`quad|front|back|right|left|top|iso`) of all named scene parts combined.
@@ -708,18 +830,29 @@ pub unsafe extern "C" fn forma_session_export_scene_png_view(
 /// Render a 1200x900 dimensioned engineering SVG blueprint of all named scene parts combined.
 #[no_mangle]
 pub extern "C" fn forma_session_export_scene_svg(id: u32) -> u32 {
+    export_scene_svg_impl(id, true)
+}
+
+/// Render a 1200x900 dimensioned engineering SVG blueprint without mutating export sync revision.
+#[no_mangle]
+pub extern "C" fn forma_session_export_scene_svg_raw(id: u32) -> u32 {
+    export_scene_svg_impl(id, false)
+}
+
+/// Commit render (`is_render != 0`) or export (`is_render == 0`) sync revision after output succeeds.
+#[no_mangle]
+pub extern "C" fn forma_session_mark_sync(id: u32, is_render: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        match scene.export_blueprint_svg_scene_string() {
-            Ok(svg) => {
-                scene.mark_exported();
-                s.set_ok_str(svg)
-            }
-            Err(e) => s.set_err(e.to_string()),
+        if is_render != 0 {
+            scene.mark_rendered();
+        } else {
+            scene.mark_exported();
         }
+        s.set_ok_str("ok")
     })
 }
 

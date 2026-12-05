@@ -151,6 +151,25 @@ function collectExportPaths(args) {
   return out;
 }
 
+function pngDimensions(bytes, fallback) {
+  if (
+    bytes &&
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[12] === 0x49 &&
+    bytes[13] === 0x48 &&
+    bytes[14] === 0x44 &&
+    bytes[15] === 0x52
+  ) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return [dv.getUint32(16, false), dv.getUint32(20, false)];
+  }
+  return [fallback, fallback];
+}
+
 async function exportSinglePath(session, p, { part, isScene, size, view }) {
   const parent = dirname(p);
   if (parent && parent !== ".") {
@@ -161,18 +180,21 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     const partsCount = Object.keys(session.inspect().parts ?? {}).length;
     if (ext === "png") {
       const t0 = performance.now();
-      const bytes = session.exportViewPngBytes({ size, view, scene: true });
+      const bytes = session.exportViewPngBytes({ size, view, scene: true, markSync: false });
       await writeFile(p, bytes);
+      session.markRendered();
+      const [w, h] = pngDimensions(bytes, size);
       const ms = performance.now() - t0;
       return [
-        `OK rendered ${size}x${size} scene ${view} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
+        `OK rendered ${w}x${h} scene ${view} preview '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
         bytes,
       ];
     }
     if (ext === "svg") {
       const t0 = performance.now();
-      const svg = session.exportSceneSvg();
+      const svg = session.exportSceneSvg({ markSync: false });
       await writeFile(p, svg, "utf-8");
+      session.markExported();
       const ms = performance.now() - t0;
       return [
         `OK drew scene engineering blueprint '${p}' (parts=${partsCount}) [${ms.toFixed(2)}ms]`,
@@ -180,27 +202,33 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
       ];
     }
     if (ext === "blend") {
-      await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), p);
+      await writeBlendFromGlbBytes(session.exportSceneBytes("glb", { markSync: false }), p);
+      session.markExported();
       const byteLen = (await stat(p)).size;
       return [`OK exported multi-node scene '${p}' (${byteLen} bytes, parts=${partsCount})`, null];
     }
-    const bytes = session.exportSceneBytes(ext);
+    const bytes = session.exportSceneBytes(ext, { markSync: false });
     await writeFile(p, bytes);
+    session.markExported();
     return [`OK exported multi-node scene '${p}' (${bytes.length} bytes, parts=${partsCount})`, null];
   }
 
   const t0 = performance.now();
   if (ext === "png") {
-    const bytes = session.exportViewPngBytes({ part, size, view, scene: false });
+    const bytes = session.exportViewPngBytes({ part, size, view, scene: false, markSync: false });
     await writeFile(p, bytes);
+    session.markRendered();
+    const [w, h] = pngDimensions(bytes, size);
     const ms = performance.now() - t0;
-    return [`OK rendered ${size}x${size} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
+    return [`OK rendered ${w}x${h} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
   }
   if (ext === "blend") {
-    await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
+    await writeBlendFromGlbBytes(session.exportBytes("glb", { part, markSync: false }), p);
+    session.markExported();
   } else {
-    const writtenBytes = session.exportBytes(ext, { part, size });
+    const writtenBytes = session.exportBytes(ext, { part, size, markSync: false });
     await writeFile(p, writtenBytes);
+    session.markExported();
   }
   const ms = performance.now() - t0;
   if (ext === "svg") {
