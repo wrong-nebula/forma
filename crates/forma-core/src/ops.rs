@@ -763,12 +763,125 @@ fn try_bevel_vertical_prism(
         make_extrude_2d_with_holes(&rounded, &holes, z0, z1, op_id).ok()?
     };
     res.tag_all_faces("bevel");
-    if mesh.materials.len() == 1 {
-        res.assign_material(mesh.materials[0].clone(), None);
-    }
+    propagate_prism_materials(mesh, &mut res);
     res.smooth_angle_deg = mesh.smooth_angle_deg;
     res.weighted_normals = mesh.weighted_normals;
     Some((res, min_clamped_d))
+}
+
+fn point_to_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.len_sq();
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.len_sq();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (p - (a + ab * v)).len_sq();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.len_sq();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (p - (a + ac * w)).len_sq();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (p - (b + (c - b) * w)).len_sq();
+    }
+    let sum = va + vb + vc;
+    if sum.abs() <= 1e-18 {
+        return ap.len_sq().min(bp.len_sq()).min(cp.len_sq());
+    }
+    let denom = 1.0 / sum;
+    let v = vb * denom;
+    let w = vc * denom;
+    (p - (a + ab * v + ac * w)).len_sq()
+}
+
+fn point_to_face_dist_sq(mesh: &PolyMesh, fi: usize, p: Vec3) -> f64 {
+    let mut best = f64::INFINITY;
+    for [i0, i1, i2] in mesh.triangulate_face(fi) {
+        let d = point_to_tri_dist_sq(p, mesh.verts[i0], mesh.verts[i1], mesh.verts[i2]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+/// Copy `src.materials` to `dst` and map each face's `mat_id` to the closest matching
+/// cap or side face in `src`.
+fn propagate_prism_materials(src: &PolyMesh, dst: &mut PolyMesh) {
+    if src.materials.is_empty() {
+        return;
+    }
+    dst.materials = src.materials.clone();
+    if src.materials.len() == 1 {
+        for f in &mut dst.faces {
+            f.mat_id = 0;
+        }
+        return;
+    }
+    let src_normals: Vec<Vec3> = (0..src.faces.len()).map(|fi| src.face_normal(fi)).collect();
+    for dfi in 0..dst.faces.len() {
+        let dn = dst.face_normal(dfi);
+        let dc = dst.face_centroid(dfi);
+        let is_top = dn.z > 0.99;
+        let is_bot = dn.z < -0.99;
+        let mut best_d2 = f64::INFINITY;
+        let mut best_dot = f64::NEG_INFINITY;
+        let mut best_mat = u16::MAX;
+        let mut best_sfi = usize::MAX;
+        for (sfi, sf) in src.faces.iter().enumerate() {
+            let sn = src_normals[sfi];
+            let compatible = if is_top {
+                sn.z > 0.99
+            } else if is_bot {
+                sn.z < -0.99
+            } else {
+                sn.z.abs() <= 0.99
+            };
+            if !compatible {
+                continue;
+            }
+            let d2 = point_to_face_dist_sq(src, sfi, dc);
+            let dot = dn.dot(sn);
+            let tie_tol = 1e-10 * (1.0 + d2 + best_d2);
+            let better = if (d2 - best_d2).abs() <= tie_tol {
+                (dot > best_dot + 1e-6)
+                    || ((dot - best_dot).abs() <= 1e-6
+                        && (sf.mat_id, sfi) < (best_mat, best_sfi))
+            } else {
+                d2 < best_d2
+            };
+            if better {
+                best_d2 = d2;
+                best_dot = dot;
+                best_mat = sf.mat_id;
+                best_sfi = sfi;
+            }
+        }
+        if best_sfi != usize::MAX {
+            dst.faces[dfi].mat_id = best_mat;
+        }
+    }
 }
 
 type ZPrismRing = (Vec<(f64, f64)>, f64);
@@ -1145,10 +1258,8 @@ fn try_bevel_z_rims(
     }
 
     let mut m = PolyMesh::new();
-    m.materials = mesh.materials.clone();
     m.smooth_angle_deg = mesh.smooth_angle_deg;
     m.weighted_normals = mesh.weighted_normals;
-    let uniform_mat = if mesh.materials.len() == 1 { Some(0u16) } else { None };
     let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
     for (p2, z, _) in &clean_rings {
         let mut ring = Vec::with_capacity(n);
@@ -1181,11 +1292,7 @@ fn try_bevel_z_rims(
         .copied()
         .collect();
     m.add_face(top_f, op_id, Some("top"));
-    if let Some(mid) = uniform_mat {
-        for f in &mut m.faces {
-            f.mat_id = mid;
-        }
-    }
+    propagate_prism_materials(mesh, &mut m);
     m.ensure_outward_winding();
     Some((m, clamped_w))
 }
@@ -1314,7 +1421,10 @@ fn bevel_general_polyhedron(
                 quad.pop();
             }
             if quad.len() >= 3 {
-                out.add_face(quad, op_id, Some("bevel"));
+                let fi = out.add_face(quad, op_id, Some("bevel"));
+                let m0 = mesh.faces[f0].mat_id;
+                let m1 = mesh.faces[f1].mat_id;
+                out.faces[fi].mat_id = if m0 == m1 { m0 } else { m0.min(m1) };
             }
         }
     }
@@ -1356,7 +1466,8 @@ fn bevel_general_polyhedron(
         corners.sort_by(|a, b| a.0.total_cmp(&b.0));
         let poly: SmallVec<[usize; 4]> = corners.into_iter().map(|(_, vi)| vi).collect();
         if poly.len() >= 3 {
-            out.add_face(poly, op_id, Some("bevel_corner"));
+            let fi = out.add_face(poly, op_id, Some("bevel_corner"));
+            out.faces[fi].mat_id = inc.iter().map(|&f| mesh.faces[f].mat_id).min().unwrap_or(0);
         }
     }
 

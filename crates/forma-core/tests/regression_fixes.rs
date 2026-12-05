@@ -555,3 +555,106 @@ fn test_concave_loft_alignment_hollow_loft_and_3d_sheet() {
     assert!(inv_p.signed_volume > 0.0);
     assert!(!has_self_intersections(&poncho));
 }
+
+#[test]
+fn bevel_preserves_per_face_materials_across_all_paths() {
+    use forma_core::invariants::MeshInvariants;
+    use forma_core::ops::bevel_edges;
+    use forma_core::selector::{EdgeSelector, FaceSelector};
+
+    let solid_mat = |name: &str, color: [f32; 4]| Material {
+        name: name.into(),
+        color,
+        ..Default::default()
+    };
+
+    let mut mesh = make_box(4.0, 4.0, 2.0, 1);
+    mesh.assign_material_by_selector(
+        solid_mat("sides_mat", [0.8, 0.2, 0.2, 1.0]),
+        Some(&FaceSelector::Sides),
+    );
+    mesh.assign_material_by_selector(
+        solid_mat("top_mat", [0.2, 0.4, 0.9, 1.0]),
+        Some(&FaceSelector::Top),
+    );
+    assert_eq!(mesh.materials.len(), 3);
+
+    // 1. Vertical prism bevel path
+    let vert = bevel_edges(&mesh, &EdgeSelector::Vertical, 0.3, 3, 2).expect("vertical bevel");
+    assert!(MeshInvariants::compute(&vert).watertight);
+    assert_eq!(vert.materials.len(), 3);
+    for (fi, f) in vert.faces.iter().enumerate() {
+        let nz = vert.face_normal(fi).z;
+        if nz > 0.9 {
+            assert_eq!(f.mat_id, 2, "top face should retain top_mat");
+        } else if nz < -0.9 {
+            assert_eq!(f.mat_id, 0, "bottom face should retain default mat");
+        } else {
+            assert_eq!(f.mat_id, 1, "side/fillet faces should retain sides_mat");
+        }
+    }
+
+    // 2. Z-rim top_rim bevel path
+    let top_rim = bevel_edges(&mesh, &EdgeSelector::TopRim, 0.2, 2, 3).expect("top_rim bevel");
+    assert!(MeshInvariants::compute(&top_rim).watertight);
+    assert_eq!(top_rim.materials.len(), 3);
+    assert!(top_rim.faces.iter().any(|f| f.mat_id == 0));
+    assert!(top_rim.faces.iter().any(|f| f.mat_id == 1));
+    assert!(top_rim.faces.iter().any(|f| f.mat_id == 2));
+
+    // 3. Z-rim bottom_rim bevel path
+    let bot_rim =
+        bevel_edges(&mesh, &EdgeSelector::BottomRim, 0.2, 1, 4).expect("bottom_rim bevel");
+    assert!(MeshInvariants::compute(&bot_rim).watertight);
+    assert_eq!(bot_rim.materials.len(), 3);
+    assert!(bot_rim.faces.iter().any(|f| f.mat_id == 0));
+    assert!(bot_rim.faces.iter().any(|f| f.mat_id == 1));
+    assert!(bot_rim.faces.iter().any(|f| f.mat_id == 2));
+
+    // 4. General polyhedron bevel path (tilted solid so fast paths do not apply)
+    let mut tilted = mesh.clone();
+    tilted.rotate_deg(30.0, 20.0, 0.0);
+    let gen = bevel_edges(&tilted, &EdgeSelector::All, 0.2, 1, 5).expect("general bevel");
+    assert!(MeshInvariants::compute(&gen).watertight);
+    assert_eq!(gen.materials.len(), 3);
+    assert!(gen.faces.iter().any(|f| f.mat_id == 0));
+    assert!(gen.faces.iter().any(|f| f.mat_id == 1));
+    assert!(gen.faces.iter().any(|f| f.mat_id == 2));
+    // 4 side-to-side edges (min(1,1)=1) + 4 top-to-side edges (min(2,1)=1) = 8;
+    // 4 bottom-to-side edges (min(0,1)=0) = 4
+    let bevel_mat1_count = gen
+        .faces
+        .iter()
+        .filter(|f| f.has_tag("bevel") && f.mat_id == 1)
+        .count();
+    let bevel_mat0_count = gen
+        .faces
+        .iter()
+        .filter(|f| f.has_tag("bevel") && f.mat_id == 0)
+        .count();
+    assert_eq!(bevel_mat1_count, 8);
+    assert_eq!(bevel_mat0_count, 4);
+
+    // 5. Distinct per-side materials survive vertical bevel
+    let mut multi_side = make_box(4.0, 4.0, 2.0, 6);
+    multi_side.assign_material_by_selector(
+        solid_mat("front_m", [1.0, 0.0, 0.0, 1.0]),
+        Some(&FaceSelector::Front),
+    );
+    multi_side.assign_material_by_selector(
+        solid_mat("right_m", [0.0, 1.0, 0.0, 1.0]),
+        Some(&FaceSelector::Right),
+    );
+    multi_side.assign_material_by_selector(
+        solid_mat("top_m", [0.0, 0.0, 1.0, 1.0]),
+        Some(&FaceSelector::Top),
+    );
+    let multi_bevel =
+        bevel_edges(&multi_side, &EdgeSelector::Vertical, 0.3, 2, 7).expect("multi-side bevel");
+    for mid in 0..4u16 {
+        assert!(
+            multi_bevel.faces.iter().any(|f| f.mat_id == mid),
+            "expected material id {mid} to survive vertical bevel"
+        );
+    }
+}

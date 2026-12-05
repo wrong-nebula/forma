@@ -580,3 +580,49 @@ fn issue_116_lattice_mast_crossing_box_and_tube_beams() {
         );
     }
 }
+
+#[test]
+fn mat_and_color_honor_face_selectors_and_survive_bevel() {
+    // Issue #172: mat(..., faces=sides) and mat(..., faces=all), plus color(..., faces=sides)
+    let script = r#"
+p_sides = box(10, 10, 4) | mat("red", color=(1.0, 0.0, 0.0), faces=sides)
+p_all = box(10, 10, 4) | mat("red", color=(1.0, 0.0, 0.0)) | mat("blue", color=(0.0, 0.0, 1.0), faces=all)
+p_color_sides = box(6, 6, 3) | color(0.0, 1.0, 0.0, faces="sides")
+p_bevel = box(10, 10, 4)
+  | mat("side_m", color=(0.0, 0.7, 0.0), faces=sides)
+  | mat("top_m", color=(0.7, 0.0, 0.0), faces=top)
+  | bevel(top_rim, 0.5, segs=2)
+"#;
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, script).expect("eval mat + bevel script");
+
+    let p_sides = s.get_part("p_sides").expect("p_sides");
+    assert_eq!(p_sides.materials.len(), 2);
+    let side_faces = p_sides.faces.iter().filter(|f| f.mat_id == 1).count();
+    let cap_faces = p_sides.faces.iter().filter(|f| f.mat_id == 0).count();
+    assert_eq!(side_faces, 4);
+    assert_eq!(cap_faces, 2);
+
+    let p_all = s.get_part("p_all").expect("p_all");
+    assert!(p_all.faces.iter().all(|f| f.mat_id == 1));
+
+    let p_color_sides = s.get_part("p_color_sides").expect("p_color_sides");
+    assert_eq!(p_color_sides.materials.len(), 2);
+    assert_eq!(p_color_sides.faces.iter().filter(|f| f.mat_id == 1).count(), 4);
+    assert_eq!(p_color_sides.faces.iter().filter(|f| f.mat_id == 0).count(), 2);
+
+    // Issue #173: multi-material assignments survive bevel in GLB export
+    let p_bevel = s.get_part("p_bevel").expect("p_bevel");
+    assert_eq!(p_bevel.materials.len(), 3);
+    assert!(p_bevel.faces.iter().any(|f| f.mat_id == 0));
+    assert!(p_bevel.faces.iter().any(|f| f.mat_id == 1));
+    assert!(p_bevel.faces.iter().any(|f| f.mat_id == 2));
+
+    let glb = write_glb_bytes_with_unit(p_bevel, false, Unit::Millimeter).expect("glb export");
+    let imported = read_glb_bytes(&glb).expect("glb roundtrip");
+    assert_eq!(imported.materials.len(), 3, "all 3 materials must round-trip in GLB");
+    assert!(imported.faces.iter().any(|f| f.mat_id == 0));
+    assert!(imported.faces.iter().any(|f| f.mat_id == 1));
+    assert!(imported.faces.iter().any(|f| f.mat_id == 2));
+}

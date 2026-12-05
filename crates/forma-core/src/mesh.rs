@@ -320,6 +320,36 @@ impl PolyMesh {
         }
     }
 
+    /// Assign a PBR material to all faces matching `selector` (or all faces if `None`).
+    pub fn assign_material_by_selector(
+        &mut self,
+        mat: Material,
+        selector: Option<&crate::selector::FaceSelector>,
+    ) {
+        let indices: Option<Vec<usize>> = match selector {
+            None | Some(crate::selector::FaceSelector::All) => None,
+            Some(sel) => Some(sel.select(self)),
+        };
+        if indices.is_some() && self.materials.is_empty() {
+            self.materials.push(Material::default());
+        }
+        let id = self.add_material(mat);
+        match indices {
+            None => {
+                for f in &mut self.faces {
+                    f.mat_id = id;
+                }
+            }
+            Some(idxs) => {
+                for fi in idxs {
+                    if let Some(f) = self.faces.get_mut(fi) {
+                        f.mat_id = id;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn alloc_lineage(&mut self) -> LineageId {
         let id = self.next_lineage;
         self.next_lineage += 1;
