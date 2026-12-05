@@ -765,10 +765,50 @@ fn try_bevel_vertical_prism(
     res.tag_all_faces("bevel");
     if mesh.materials.len() == 1 {
         res.assign_material(mesh.materials[0].clone(), None);
+    } else if mesh.materials.len() > 1 {
+        transfer_face_materials(mesh, &mut res);
     }
     res.smooth_angle_deg = mesh.smooth_angle_deg;
     res.weighted_normals = mesh.weighted_normals;
     Some((res, min_clamped_d))
+}
+
+/// Give every face of `dst` (rebuilt from `src`, e.g. a re-extruded prism) the material of the
+/// closest `src` face facing the same way (#173: vertical bevel dropped per-face materials).
+fn transfer_face_materials(src: &PolyMesh, dst: &mut PolyMesh) {
+    dst.materials = src.materials.clone();
+    let info = |m: &PolyMesh, fi: usize| -> (Vec3, Vec3) {
+        let f = &m.faces[fi];
+        let mut c = Vec3::ZERO;
+        for &v in &f.verts {
+            c += m.verts[v];
+        }
+        (c / f.verts.len().max(1) as f64, m.face_normal(fi))
+    };
+    let src_info: Vec<(Vec3, Vec3, u16)> = (0..src.faces.len())
+        .map(|fi| {
+            let (c, n) = info(src, fi);
+            (c, n, src.faces[fi].mat_id)
+        })
+        .collect();
+    for fi in 0..dst.faces.len() {
+        let (c, n) = info(dst, fi);
+        let mut best: Option<(f64, u16)> = None;
+        for &(sc, sn, mid) in &src_info {
+            // Prefer faces facing the same way; break ties by distance.
+            let facing = n.dot(sn);
+            if facing < 0.5 {
+                continue;
+            }
+            let d = (sc - c).len_sq() * (2.0 - facing);
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, mid));
+            }
+        }
+        if let Some((_, mid)) = best {
+            dst.faces[fi].mat_id = mid;
+        }
+    }
 }
 
 type ZPrismRing = (Vec<(f64, f64)>, f64);
