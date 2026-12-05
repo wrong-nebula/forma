@@ -238,6 +238,26 @@ section(flange, 0.0)
   }
   assert.equal(syntaxErrCode, 1, "syntax error must exit with code 1");
 
+  // --render always writes PNG and --draw always writes SVG: a path with another extension exits 2 and writes nothing
+  for (const [args, msg, file] of [
+    [["eval", "--render", join(tmp, "shot.jpg")], "--render expects a .png path", "shot.jpg"],
+    [["eval", "--draw", join(tmp, "sheet.png")], "--draw expects a .svg path", "sheet.png"],
+    [["render", "--out", join(tmp, "r.jpg")], "--out expects a .png path", "r.jpg"],
+    [["draw", "--out", join(tmp, "d.png")], "--out expects a .svg path", "d.png"],
+  ]) {
+    let code = 0;
+    let stderr = "";
+    try {
+      execFileSync(process.execPath, [cli, ...args, "-"], { input: "a = box(1, 1, 1)\n", stdio: "pipe" });
+    } catch (err) {
+      code = err.status;
+      stderr = String(err.stderr);
+    }
+    assert.equal(code, 2, `${args.join(" ")} must exit with code 2`);
+    assert.ok(stderr.includes(msg), `${args.join(" ")}: ${stderr}`);
+    assert.throws(() => statSync(join(tmp, file)), `${args.join(" ")} must not write ${file}`);
+  }
+
   // Issue #58: --scene renders & draws all named parts, and --view selects single-angle camera
   const twoPartCode = "a = box(1, 1, 1)\nb = sphere(0.5) | move(3, 0, 0)\n";
   const singlePng = join(tmp, "single.png");
