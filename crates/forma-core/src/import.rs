@@ -468,6 +468,74 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                 local_v.push(vi);
             }
 
+            // Optional per-vertex COLOR_0 (glTF 2.0 linear VEC3/VEC4 in FLOAT/UNSIGNED_SHORT/UNSIGNED_BYTE)
+            let local_colors: Option<Vec<[f32; 4]>> = if let Some(col_acc_i) =
+                prim.get("attributes").and_then(|a| a.get("COLOR_0")).and_then(|v| v.as_u64())
+            {
+                let col_acc = accessors.get(col_acc_i as usize).ok_or("GLB COLOR_0 accessor OOB")?;
+                let col_bv_i = col_acc
+                    .get("bufferView")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("GLB COLOR_0 missing bufferView")? as usize;
+                let col_bv = buffer_views.get(col_bv_i).ok_or("GLB COLOR_0 bufferView OOB")?;
+                let col_count = usize::try_from(col_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0))
+                    .map_err(|_| "GLB COLOR_0 count overflow")?;
+                let ctype = col_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+                let num_comps: usize = match col_acc.get("type").and_then(|v| v.as_str()) {
+                    Some("VEC3") => 3,
+                    Some("VEC4") => 4,
+                    _ => 0,
+                };
+                let comp_sz: usize = match ctype {
+                    5121 => 1,
+                    5123 => 2,
+                    5126 => 4,
+                    _ => 0,
+                };
+                if col_count == pos_count && num_comps >= 3 && comp_sz > 0 {
+                    let elem_sz = num_comps * comp_sz;
+                    let bv_off = usize::try_from(col_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                        .map_err(|_| "GLB COLOR_0 bufferView offset overflow")?;
+                    let acc_off = usize::try_from(col_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0))
+                        .map_err(|_| "GLB COLOR_0 accessor offset overflow")?;
+                    let off = bv_off.checked_add(acc_off).ok_or("GLB COLOR_0 offset overflow")?;
+                    let stride = usize::try_from(col_bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(elem_sz as u64))
+                        .map_err(|_| "GLB COLOR_0 stride overflow")?;
+                    let end_opt = col_count
+                        .checked_sub(1)
+                        .and_then(|last| last.checked_mul(stride))
+                        .and_then(|span| off.checked_add(span))
+                        .and_then(|e| e.checked_add(elem_sz));
+                    if stride >= elem_sz && end_opt.is_some_and(|e| e <= bin.len()) {
+                        let mut cols = Vec::with_capacity(col_count);
+                        for i in 0..col_count {
+                            let base = off + i * stride;
+                            let mut lin = [1.0f32; 4];
+                            for (k, ch) in lin.iter_mut().enumerate().take(num_comps) {
+                                let o = base + k * comp_sz;
+                                *ch = match ctype {
+                                    5121 => bin[o] as f32 / 255.0,
+                                    5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as f32 / 65535.0,
+                                    5126 => {
+                                        let v = f32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]);
+                                        if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 }
+                                    }
+                                    _ => 1.0,
+                                };
+                            }
+                            cols.push(crate::export::linear_rgba_to_srgb(lin));
+                        }
+                        Some(cols)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             // Optional PBR material
             let mat_slot: Option<u16> = prim
                 .get("material")
@@ -541,8 +609,8 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     Some(slot)
                 });
 
-            // Read triangle indices (or non-indexed triples)
-            let indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
+            // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
+            let local_indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
                 let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
                 let idx_bv_i = idx_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB indices missing bufferView")? as usize;
                 let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
@@ -579,26 +647,30 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     if ix >= local_v.len() {
                         return Err("GLB index exceeds POSITION count".into());
                     }
-                    v.push(local_v[ix]);
+                    v.push(ix);
                 }
                 v
             } else {
-                local_v
+                (0..local_v.len()).collect()
             };
 
-            for tri in indices.chunks_exact(3) {
+            for tri_local in local_indices.chunks_exact(3) {
                 if out.faces.len() >= MAX_IMPORT_FACES {
                     return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
+                let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    let ordered = if flip_winding {
-                        [tri[0], tri[2], tri[1]]
+                    let (ordered, col_ord) = if flip_winding {
+                        ([tri[0], tri[2], tri[1]], [tri_local[0], tri_local[2], tri_local[1]])
                     } else {
-                        [tri[0], tri[1], tri[2]]
+                        ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
                     };
                     let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
                     if let Some(slot) = mat_slot {
                         out.faces[fi].mat_id = slot;
+                    }
+                    if let Some(ref cols) = local_colors {
+                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
                     }
                 }
             }

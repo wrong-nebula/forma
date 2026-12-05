@@ -410,6 +410,13 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
             topo_uv_hash = fnv_mix(topo_uv_hash, uq);
             topo_uv_hash = fnv_mix(topo_uv_hash, vq);
         }
+        topo_uv_hash = fnv_mix(topo_uv_hash, f.colors.len() as u64);
+        for c in &f.colors {
+            for &ch in c {
+                let cq = (ch * 1e4).round() as i64 as u64;
+                topo_uv_hash = fnv_mix(topo_uv_hash, cq);
+            }
+        }
     }
 
     MeshSignature {

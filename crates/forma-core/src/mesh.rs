@@ -84,6 +84,8 @@ pub struct Face {
     pub mat_id: u16,
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub colors: Vec<[f32; 4]>,
 }
 
 impl Face {
@@ -95,6 +97,7 @@ impl Face {
             op_id,
             mat_id: 0,
             uvs: Vec::new(),
+            colors: Vec::new(),
         }
     }
 
@@ -556,13 +559,19 @@ impl PolyMesh {
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
             let has_uvs = f.uvs.len() == f.verts.len();
-            if has_uvs {
+            let has_colors = f.colors.len() == f.verts.len();
+            if has_uvs || has_colors {
                 for [ca, cb, cc] in self.triangulate_face_corners(fi) {
                     let tri = [f.verts[ca], f.verts[cb], f.verts[cc]];
                     let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
                     nf.tags = f.tags.clone();
                     nf.mat_id = f.mat_id;
-                    nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
+                    if has_uvs {
+                        nf.uvs = vec![f.uvs[ca], f.uvs[cb], f.uvs[cc]];
+                    }
+                    if has_colors {
+                        nf.colors = vec![f.colors[ca], f.colors[cb], f.colors[cc]];
+                    }
                     out.faces.push(nf);
                 }
             } else {
@@ -607,6 +616,9 @@ impl PolyMesh {
             f.verts.reverse();
             if f.uvs.len() == f.verts.len() {
                 f.uvs.reverse();
+            }
+            if f.colors.len() == f.verts.len() {
+                f.colors.reverse();
             }
         }
     }
@@ -691,14 +703,19 @@ impl PolyMesh {
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
         for mut f in self.faces.drain(..) {
             let has_uvs = f.uvs.len() == f.verts.len();
+            let has_colors = f.colors.len() == f.verts.len();
             let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
             let mut dedup_uvs: Vec<[f32; 2]> = Vec::with_capacity(f.uvs.len());
+            let mut dedup_colors: Vec<[f32; 4]> = Vec::with_capacity(f.colors.len());
             for (idx, &vi) in f.verts.iter().enumerate() {
                 let nvi = remap[vi];
                 if dedup.last().copied() != Some(nvi) {
                     dedup.push(nvi);
                     if has_uvs {
                         dedup_uvs.push(f.uvs[idx]);
+                    }
+                    if has_colors {
+                        dedup_colors.push(f.colors[idx]);
                     }
                 }
             }
@@ -707,6 +724,9 @@ impl PolyMesh {
                 if has_uvs {
                     dedup_uvs.pop();
                 }
+                if has_colors {
+                    dedup_colors.pop();
+                }
             }
             if dedup.len() < 3 {
                 continue;
@@ -714,6 +734,9 @@ impl PolyMesh {
             f.verts = dedup;
             if has_uvs {
                 f.uvs = dedup_uvs;
+            }
+            if has_colors {
+                f.colors = dedup_colors;
             }
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;

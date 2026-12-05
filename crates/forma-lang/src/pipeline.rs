@@ -410,6 +410,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "decimate" | "lod" | "remesh" | "group" => 1,
         "flat" => 0,
         "smooth" | "unwrap" | "uv" => 2,
+        "vcolor" | "bake_color" => 1,
         "solidify" | "deform" | "bisect" => 3,
         _ => return None,
     })
@@ -438,7 +439,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
-    "solidify", "deform", "unwrap", "uv", "remesh", "bisect", "group",
+    "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "group",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -576,6 +577,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
         "unwrap" | "uv" => &["angle", "margin"],
+        "vcolor" | "bake_color" => &["color", "low", "high", "axis", "sun", "shadow", "ambient", "steps", "ao", "faces", "multiply"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
@@ -1637,7 +1639,7 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "mat" | "material" | "color"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "remesh" | "bisect" => {
+            | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -2398,6 +2400,53 @@ impl<'a> Parser<'a> {
                     stats.charts, stats.utilization * 100.0, stats.mean_stretch, stats.inverted_tris
                 ));
                 Ok(mesh)
+            }
+            "vcolor" | "bake_color" => {
+                let mut params = forma_core::ops::VColorParams::default();
+                if let Some(cv) = kw.get("color").or_else(|| pos.first()) {
+                    params.color = Some(cv.as_rgba(&ctx)?);
+                }
+                if let Some(lv) = kw.get("low") {
+                    params.low = Some(lv.as_rgba(&ctx)?);
+                }
+                if let Some(hv) = kw.get("high") {
+                    params.high = Some(hv.as_rgba(&ctx)?);
+                }
+                if params.low.is_some() != params.high.is_some() {
+                    return Err(format!("{ctx}: gradient requires both low= and high= colors"));
+                }
+                if let Some(axv) = kw.get("axis") {
+                    let s = axv.as_str(&ctx)?;
+                    params.axis = match s.to_ascii_lowercase().as_str() {
+                        "x" => 0,
+                        "y" => 1,
+                        "z" => 2,
+                        _ => return Err(format!("{ctx}: axis must be x, y, or z (got '{s}')")),
+                    };
+                }
+                if let Some(sv) = kw.get("sun") {
+                    params.sun = Some(sv.as_vec3(&ctx)?);
+                }
+                if let Some(shv) = kw.get("shadow") {
+                    params.shadow = Some(shv.as_rgba(&ctx)?);
+                }
+                if let Some(av) = kw.get("ambient") {
+                    params.ambient = av.as_num(&ctx)? as f32;
+                }
+                if let Some(stv) = kw.get("steps") {
+                    params.steps = whole_count(stv.as_num(&ctx)?, &ctx)? as u32;
+                }
+                if let Some(aov) = kw.get("ao") {
+                    params.ao = aov.as_num(&ctx)? as f32;
+                }
+                if let Some(fv) = kw.get("faces") {
+                    let sel_s = fv.as_str(&ctx)?;
+                    params.selector = Some(FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?);
+                }
+                if let Some(mv) = kw.get("multiply") {
+                    params.multiply = mv.as_bool(&ctx)?;
+                }
+                forma_core::ops::op_vcolor(&mesh, &params).map_err(|e| format!("{ctx}: {e}"))
             }
             "remesh" => {
                 let vs = kw.get("voxel_size").or_else(|| kw.get("size")).or_else(|| pos.first())

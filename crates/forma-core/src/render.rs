@@ -559,7 +559,7 @@ fn render_views_to_png(
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
-        let (base_rgb, emissive_rgb, alpha, double_sided) =
+        let (mut base_rgb, emissive_rgb, mut alpha, double_sided) =
             if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
                 let raw_a = mat.color[3].clamp(0.0, 1.0);
                 let trans = mat.transmission.clamp(0.0, 1.0);
@@ -579,6 +579,22 @@ fn render_views_to_png(
             } else {
                 ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
             };
+        if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
+            let inv_n = 1.0 / (f.colors.len() as f32);
+            let mut avg = [0.0f32; 4];
+            for c in &f.colors {
+                for k in 0..4 {
+                    avg[k] += c[k].clamp(0.0, 1.0) * inv_n;
+                }
+            }
+            if mesh.materials.get(f.mat_id as usize).is_some() {
+                base_rgb = [base_rgb[0] * avg[0], base_rgb[1] * avg[1], base_rgb[2] * avg[2]];
+                alpha = (alpha * avg[3]).clamp(0.0, 1.0);
+            } else {
+                base_rgb = [avg[0], avg[1], avg[2]];
+                alpha = avg[3].clamp(0.0, 1.0);
+            }
+        }
         let is_trans = alpha < 0.995;
         face_translucent.push(is_trans);
         let nv_f = f.verts.len();

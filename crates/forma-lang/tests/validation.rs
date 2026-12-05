@@ -182,3 +182,24 @@ fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
     let err = pipe_err("a = box(1, 1");
     assert!(err.contains("expected ')'") && err.contains("end of input"), "err={err}");
 }
+
+#[test]
+fn pipe_vcolor_and_bake_color_export_glb_color0() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(
+        &mut s,
+        Dialect::Pipe,
+        "rock = sphere(1.0) | vcolor(low=(0.2,0.25,0.3), high=(0.7,0.75,0.8), sun=(0.4,-0.5,0.8), steps=3, ao=0.3)\n\
+         cap = box(1,1,1) | bake_color((0.9,0.4,0.2), faces=\"top\")",
+    )
+    .expect("vcolor & bake_color in pipe");
+    assert!(s.get_invariants("rock").expect("rock inv").watertight);
+    let rock = s.get_part("rock").expect("rock");
+    assert!(rock.faces.iter().all(|f| f.colors.len() == f.verts.len()));
+
+    let err = pipe_err("p = box(1,1,1) | vcolor(low=(0.1,0.2,0.3))");
+    assert!(err.contains("both low= and high="), "{err}");
+    let err = pipe_err("p = box(1,1,1) | vcolor(steps=1)");
+    assert!(err.contains("steps must be 0"), "{err}");
+}
