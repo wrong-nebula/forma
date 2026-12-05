@@ -668,3 +668,93 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+/// Signed area of a 2D loop (shoelace).
+fn loop_area(p: &[(f64, f64)]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| p[i].0 * p[(i + 1) % n].1 - p[(i + 1) % n].0 * p[i].1).sum::<f64>() * 0.5
+}
+
+
+fn assert_plate(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>], label: &str) {
+    use forma_core::curves::make_extrude_2d_with_holes;
+    let m = make_extrude_2d_with_holes(outer, holes, 0.0, 1.0, 1).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let inv = forma_core::MeshInvariants::compute(&m);
+    assert!(inv.watertight && inv.non_manifold_edges == 0, "{label}: {inv:?}");
+    assert_eq!(inv.genus as usize, holes.len(), "{label}: one tunnel per hole");
+    let want = loop_area(outer).abs() - holes.iter().map(|h| loop_area(h).abs()).sum::<f64>();
+    assert!((inv.volume - want).abs() < 1e-6 * want.max(1.0), "{label}: volume {} vs {want}", inv.volume);
+}
+
+
+#[test]
+fn issue_184_hole_bridge_never_runs_through_its_own_hole() {
+    // The closest outer vertex (-1, 5) is straight left of the diamond, so a bridge to it would
+    // cross the hole itself.
+    assert_plate(
+        &[(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0), (-1.0, 5.0)],
+        &[vec![(0.5, 5.0), (1.5, 4.0), (2.5, 5.0), (1.5, 6.0)]],
+        "#184",
+    );
+}
+
+
+#[test]
+fn second_hole_bridges_into_the_correct_copy_of_a_shared_vertex() {
+    // Both holes bridge to the same outer vertex; the second must enter the copy that faces it.
+    assert_plate(
+        &[(4.618, 5.779), (-0.224, 7.113), (-4.054, 6.747), (-6.022, -2.691), (-4.696, -4.525), (-0.833, -6.961), (1.295, -6.661), (5.167, -7.62)],
+        &[
+            vec![(0.459, 1.226), (0.847, 1.844), (0.229, 2.232), (-0.159, 1.614)],
+            vec![(0.899, -0.779), (0.12, -0.509), (0.275, -1.319)],
+        ],
+        "shared bridge vertex",
+    );
+}
+
+
+#[test]
+fn seeded_plates_with_many_holes_stay_watertight() {
+    // Deterministic LCG so the cases are identical on every run.
+    let mut state: u64 = 0x5EED_F0F0;
+    let mut rnd = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    for case in 0..300 {
+        // Evenly spaced outer vertices with radius in [8, 10] keep every chord farther than 6.9
+        // from the centre, so holes within radius 5.5 are always inside.
+        let m = 6 + (rnd() * 7.0) as usize;
+        let outer: Vec<(f64, f64)> = (0..m)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / m as f64;
+                let r = 8.0 + 2.0 * rnd();
+                (r * a.cos(), r * a.sin())
+            })
+            .collect();
+        let mut circles: Vec<(f64, f64, f64)> = Vec::new();
+        for _ in 0..40 {
+            if circles.len() >= 5 {
+                break;
+            }
+            let (cx, cy, r) = (rnd() * 8.0 - 4.0, rnd() * 8.0 - 4.0, 0.3 + rnd() * 0.9);
+            if (cx * cx + cy * cy).sqrt() + r > 5.5 || circles.iter().any(|c| ((cx - c.0).powi(2) + (cy - c.1).powi(2)).sqrt() < c.2 + r + 0.3) {
+                continue;
+            }
+            circles.push((cx, cy, r));
+        }
+        let holes: Vec<Vec<(f64, f64)>> = circles
+            .iter()
+            .map(|&(cx, cy, r)| {
+                let s = 3 + (rnd() * 5.0) as usize;
+                let ph = rnd() * std::f64::consts::TAU;
+                (0..s).map(|j| {
+                    let a = ph + std::f64::consts::TAU * j as f64 / s as f64;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                }).collect()
+            })
+            .collect();
+        assert_plate(&outer, &holes, &format!("case {case}"));
+    }
+}
