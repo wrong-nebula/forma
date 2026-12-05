@@ -69,7 +69,7 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 /// Concise reference for Forma-Pipe (~485 o200k tokens).
 /// Keeps core MCP tool schemas strictly under 800 tokens; advanced topics load on demand via `spec_topic`.
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up, watertight, default m; scalars persist):
-name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; [e for i in range(n)]; math +-*/ sqrt sin cos tan asin acos atan atan2 abs pi; last exports; pass --scene (CLI) or scene=true (MCP) to export/render ALL parts).
+name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; [e for i in range(n) for j in range(m)]; # or line-start // comments; math +-*/%// ** sqrt sin cos tan asin acos atan atan2 abs floor ceil round min max clamp pi; last exports; pass --scene (CLI) or scene=true (MCP) to export/render ALL parts).
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h) sphere(r) torus(R,r) pipe(ro,ri,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],z0,z1,holes=) loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
@@ -93,7 +93,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "bisect" => Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)"),
-        "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=)"),
+        "load" | "import" => Some("load(\"path.glb|obj|stl\", yup=, union=false)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
         _ => None,
@@ -299,6 +299,6 @@ mod tests {
         assert!(e_bisect.contains("(usage: bisect(normal=(0,0,1), offset=0.0, clear_inner=false))"), "{e_bisect}");
 
         let e_load = eval_script(&mut s, Dialect::Pipe, "a = load()").unwrap_err();
-        assert!(e_load.contains("(usage: load(\"path.glb|obj|stl\", yup=))"), "{e_load}");
+        assert!(e_load.contains("(usage: load(\"path.glb|obj|stl\", yup=, union=false))"), "{e_load}");
     }
 }

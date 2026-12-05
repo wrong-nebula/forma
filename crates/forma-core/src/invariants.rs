@@ -550,8 +550,11 @@ pub fn lint_part_invariants(
         return;
     }
     if inv.components > 1 {
+        // text3d glyphs are inherently many disjoint shells; that is the
+        // design, not a floating-shell defect.
+        let is_text = inv.tags.contains_key("text");
         out.push(LintFinding {
-            severity: LintSeverity::Warn,
+            severity: if is_text { LintSeverity::Info } else { LintSeverity::Warn },
             code: "FLOATING_SHELL".into(),
             part: name.into(),
             message: format!(
