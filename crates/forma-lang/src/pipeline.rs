@@ -427,6 +427,19 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
     Err(format!("{ctx}: takes at most {max} positional argument(s), got {n}{kws}"))
 }
 
+/// `slots` names the parameter each positional argument fills, in order. Fails when there are more
+/// positional arguments than slots, or when a filled slot's parameter is also given by keyword. Such
+/// an argument used to be ignored: deform("curve", path=p, "x") warped along z.
+fn check_positional_slots(n: usize, slots: &[&str], kw: &HashMap<String, Val>, ctx: &str) -> Result<(), String> {
+    if n > slots.len() {
+        return Err(format!("{ctx}: takes at most {} positional argument(s) ({}), got {n}", slots.len(), slots.join(", ")));
+    }
+    match slots[..n].iter().find(|s| kw.contains_key(**s)) {
+        Some(s) => Err(format!("{ctx}: parameter '{s}' passed both positionally and by keyword (positional order: {})", slots.join(", "))),
+        None => Ok(()),
+    }
+}
+
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
@@ -2362,6 +2375,19 @@ impl<'a> Parser<'a> {
             "deform" => {
                 let mode = kw.get("mode").or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice)"))?.as_str(&ctx)?;
+                // The parameter each positional argument fills, as the arms below read them: the 3rd is
+                // the angle for bend and twist and the factor for taper. Any other mode is left unchecked
+                // so that deform_simple reports it as unknown.
+                let slots: Option<&[&str]> = match mode.to_lowercase().as_str() {
+                    "curve" => Some(&["mode", "path", "axis"]),
+                    "lattice" => Some(&["mode", "corners"]),
+                    "bend" | "twist" => Some(&["mode", "axis", "angle"]),
+                    "taper" => Some(&["mode", "axis", "factor"]),
+                    _ => None,
+                };
+                if let Some(slots) = slots {
+                    check_positional_slots(pos.len(), slots, &kw, &ctx)?;
+                }
                 match mode.to_lowercase().as_str() {
                     "curve" => {
                         let path = kw.get("path").or_else(|| pos.get(1))

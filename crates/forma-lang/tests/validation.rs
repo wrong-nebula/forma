@@ -46,6 +46,74 @@ fn pipe_rejects_extra_positional_arguments() {
 }
 
 #[test]
+fn pipe_deform_rejects_a_positional_argument_it_would_drop() {
+    // deform's positional arguments fill mode, then that mode's parameters, in order. One whose
+    // parameter was also given by keyword, or that filled none, used to be ignored: deform("curve",
+    // path=p, "x") warped along z, and deform(mode="twist", "x", 90) twisted 45 degrees around z.
+    // A misspelt mode has no parameters to check, so it still reports the mode.
+    for (src, needle) in [
+        (
+            "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], \"x\")",
+            "line 1: | deform(): parameter 'path' passed both positionally and by keyword (positional order: mode, path, axis)",
+        ),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\", axis=\"y\")", "parameter 'axis' passed both positionally and by keyword (positional order: mode, path, axis)"),
+        ("p = box(0.4,0.4,3) | deform(mode=\"twist\", \"x\", 90)", "parameter 'mode' passed both positionally and by keyword (positional order: mode, axis, angle)"),
+        ("p = box(3,0.4,0.4) | deform(\"bend\", \"x\", axis=\"y\")", "parameter 'axis' passed both positionally and by keyword (positional order: mode, axis, angle)"),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", \"x\", 90, angle=45)", "parameter 'angle' passed both positionally and by keyword (positional order: mode, axis, angle)"),
+        ("p = box(1,1,2) | deform(\"Taper\", \"z\", 1.0, factor=0.5)", "parameter 'factor' passed both positionally and by keyword (positional order: mode, axis, factor)"),
+        (
+            "c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(\"lattice\", c, corners=c)",
+            "line 2: | deform(): parameter 'corners' passed both positionally and by keyword (positional order: mode, corners)",
+        ),
+        (
+            "c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(\"lattice\", c, \"x\")",
+            "line 2: | deform(): takes at most 2 positional argument(s) (mode, corners), got 3",
+        ),
+        (
+            "b = box(2,0.4,0.4)\np = deform(b, \"curve\", path=[(0,0,0),(2,0,0)], \"x\")",
+            "line 2: | deform(): parameter 'path' passed both positionally and by keyword (positional order: mode, path, axis)",
+        ),
+        ("p = box(3,0.4,0.4) | deform(\"twsit\", \"x\", 90, angle=45)", "deform(): deform: unknown mode 'twsit'"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn pipe_valid_deform_argument_forms_still_shape_the_part() {
+    // Positional, keyword and mixed forms, in either order, read each argument once. A curve warp
+    // of a bar along a straight path as long as the bar leaves its size as it was. Twisting a
+    // 0.4 x 0.4 bar 90 degrees makes it 0.4*sqrt(2) across. A taper along x with factor 1 doubles
+    // the far end of a 2 x 1 x 1 block. The lattice cage c widens the top of a 2-unit cube to 4 x 4.
+    // No axis, angle or factor here is its default (z, 45, 0.5), so ignoring one changes the size.
+    let d = 0.4 * 2f64.sqrt();
+    for (src, want) in [
+        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")", [2.0, 0.4, 0.4]),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=x)", [2.0, 0.4, 0.4]),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", axis=x, [(0,0,0),(2,0,0)])", [2.0, 0.4, 0.4]),
+        ("p = deform(box(2,0.4,0.4), \"curve\", [(0,0,0),(2,0,0)], axis=\"x\")", [2.0, 0.4, 0.4]),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", \"x\", 90)", [3.0, d, d]),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", angle=90, \"x\")", [3.0, d, d]),
+        ("p = box(3,0.4,0.4) | deform(mode=\"twist\", axis=\"x\", angle=90)", [3.0, d, d]),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", \"x\", 90, subdivs=4)", [3.0, d, d]),
+        ("p = box(2,1,1) | deform(\"taper\", \"x\", 1.0)", [2.0, 2.0, 2.0]),
+        ("p = box(2,1,1) | deform(\"Taper\", factor=1.0, \"x\")", [2.0, 2.0, 2.0]),
+        ("c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(\"lattice\", c)", [4.0, 4.0, 2.0]),
+        ("c = [(-1,-1,-1),(1,-1,-1),(-1,1,-1),(1,1,-1),(-2,-2,1),(2,-2,1),(-2,2,1),(2,2,1)]\np = box(2,2,2) | deform(mode=\"lattice\", corners=c)", [4.0, 4.0, 2.0]),
+    ] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
+            panic!("valid script rejected: {src} -> {e}");
+        }
+        let got = forma_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+    }
+}
+
+#[test]
 fn pipe_valid_forms_from_the_spec_evaluate() {
     for src in [
         "p = box(1,2,3)",
