@@ -304,6 +304,22 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     }
 }
 
+/// The axis of radial and deform, given by keyword or position: z when absent, else the first
+/// letter of a string, as mirror and align read it; the kernel refuses a letter other than x, y or
+/// z. Any other value used to mean z.
+fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
+    let got = match v {
+        None => return Ok('z'),
+        Some(Val::Str(s)) => return s.chars().next().ok_or_else(|| format!("{ctx}: invalid axis '' (use x, y, z)")),
+        // A bare x, y or z that names a variable or part arrives here as that value.
+        Some(Val::Num(n)) => n.to_string(),
+        Some(Val::Bool(b)) => b.to_string(),
+        Some(Val::List(_)) => "a list".to_string(),
+        Some(Val::Mesh(_)) => "a mesh".to_string(),
+    };
+    Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
@@ -2328,10 +2344,7 @@ impl<'a> Parser<'a> {
                     None => (None, None),
                 };
                 let radius = kw.get("r").or_else(|| kw.get("radius")).or(pos_r).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let axis = match kw.get("axis") {
-                    Some(v) => v.as_str(&ctx)?.chars().next().unwrap_or('z'),
-                    None => 'z',
-                };
+                let axis = axis_letter(kw.get("axis"), &ctx)?;
                 let u = kw.get("union").or(pos_u).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 forma_core::ops::array_radial_ex_bounded(&mesh, cnt, radius, axis, u, self.scene.max_faces_per_part, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
@@ -2366,8 +2379,7 @@ impl<'a> Parser<'a> {
                     "curve" => {
                         let path = kw.get("path").or_else(|| pos.get(1))
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?.as_vec3_list(&ctx)?;
-                        let axis = kw.get("axis").or_else(|| pos.get(2))
-                            .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
+                        let axis = axis_letter(kw.get("axis").or_else(|| pos.get(2)), &ctx)?;
                         forma_core::deform::deform_curve(&mesh, &path, axis, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
@@ -2379,8 +2391,7 @@ impl<'a> Parser<'a> {
                         forma_core::deform::deform_lattice(&mesh, &corners, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     _ => {
-                        let axis = kw.get("axis").or_else(|| pos.get(1))
-                            .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
+                        let axis = axis_letter(kw.get("axis").or_else(|| pos.get(1)), &ctx)?;
                         let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
                         let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
                         let subdivs = whole_count(kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0), &ctx)?;

@@ -806,6 +806,14 @@ fn solidify_trimmed_z_caps(
     Some(out)
 }
 
+/// x, y or z in either case, as mirror and align take it. Any other letter used to mean z.
+fn check_axis(axis: char) -> Result<(), String> {
+    match axis.to_ascii_lowercase() {
+        'x' | 'y' | 'z' => Ok(()),
+        _ => Err(format!("invalid deform axis '{axis}' (use x, y, z)")),
+    }
+}
+
 /// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
 pub fn deform_simple(
     mesh: &PolyMesh,
@@ -816,6 +824,7 @@ pub fn deform_simple(
     subdivs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
     if mesh.faces.is_empty() {
         return Err("deform: empty mesh".into());
     }
@@ -922,6 +931,7 @@ pub fn deform_curve(
     axis: char,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
     if path.len() < 2 {
         return Err("deform_curve requires at least 2 path points".into());
     }

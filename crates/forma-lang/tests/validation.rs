@@ -110,6 +110,94 @@ fn pipe_surfaces_kernel_refusals_by_operation_name() {
 }
 
 #[test]
+fn pipe_radial_rejects_an_axis_that_is_not_a_letter() {
+    // radial(axis=) used to read any value that is not a string, and "", as z. A bare x, y or z
+    // that names a variable or part is that value, so the message says what it got.
+    for (src, needle) in [
+        ("p = box(1,1,1) | radial(4, r=2, axis=5)", "line 1: | radial(): invalid axis: got 5, not x, y or z"),
+        ("p = box(1,1,1) | pattern_radial(4, r=2, axis=(1,0,0))", "pattern_radial(): invalid axis: got a list"),
+        ("p = box(1,1,1) | radial(4, r=2, axis=true)", "radial(): invalid axis: got true"),
+        ("p = box(1,1,1) | radial(4, r=2, axis=\"\")", "radial(): invalid axis '' (use x, y, z)"),
+        (
+            "z = 2\np = box(1,1,1) | radial(4, r=2, axis=z)",
+            "line 2: | radial(): invalid axis: got 2, not x, y or z (quote the axis if a variable or part has that name)",
+        ),
+        ("x = box(1,1,1)\np = box(1,1,1) | radial(4, r=2, axis=x)", "radial(): invalid axis: got a mesh"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn pipe_deform_rejects_an_axis_that_is_not_a_letter() {
+    // deform(axis=) did the same. Its 2nd positional argument is the axis, so deform("bend", 60)
+    // used to drop the 60 and bend 45 degrees around z.
+    for (src, needle) in [
+        ("p = box(0.4,0.4,3) | deform(\"bend\", axis=5, angle=60)", "line 1: | deform(): invalid axis: got 5, not x, y or z"),
+        ("p = box(0.4,0.4,3) | deform(\"bend\", 60)", "deform(): invalid axis: got 60"),
+        ("p = box(0.4,0.4,3) | deform(\"twist\", axis=(1,0,0))", "deform(): invalid axis: got a list"),
+        ("p = box(0.4,0.4,3) | deform(\"taper\", axis=\"\")", "deform(): invalid axis '' (use x, y, z)"),
+        ("x = 1\np = box(0.4,0.4,3) | deform(\"bend\", axis=x)", "line 2: | deform(): invalid axis: got 1, not x, y or z"),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=5)", "deform(): invalid axis: got 5"),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], true)", "deform(): invalid axis: got true"),
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains(needle), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn pipe_deform_rejects_an_unknown_axis_letter() {
+    // radial, mirror and align already refused a letter other than x, y or z; deform bent,
+    // twisted, tapered and warped along z instead.
+    for src in [
+        "p = box(0.4,0.4,3) | deform(\"bend\", axis=\"q\", angle=60)",
+        "p = box(0.4,0.4,3) | deform(\"twist\", \"q\", 90)",
+        "p = box(0.4,0.4,3) | deform(\"taper\", axis=\"q\", factor=-0.5)",
+        "p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"q\")",
+        "p = box(2,0.4,0.4) | deform(\"curve\", path=[(0,0,0),(2,0,0)], axis=\"q\")",
+    ] {
+        let e = pipe_err(src);
+        assert!(e.contains("line 1: | deform(): invalid deform axis 'q' (use x, y, z)"), "{src} -> {e}");
+        assert!(e.lines().count() == 1, "one-line message expected: {e}");
+    }
+}
+
+#[test]
+fn valid_radial_and_deform_axes_still_orient_the_part() {
+    // radial(4, r=2) of a unit cube spans 5 x 5 across its axis and 1 along it. Twisting a
+    // 0.4 x 0.4 bar 90 degrees turns its ends 45 degrees each way, so it is 0.4*sqrt(2) across
+    // and keeps its length. A curve warp of such a bar along a straight path as long as the bar
+    // leaves its size as it was. Axes take either case and, as in mirror and align, only their
+    // first letter counts.
+    let d = 0.4 * 2f64.sqrt();
+    for (src, want) in [
+        ("p = box(1,1,1) | radial(4, r=2)", [5.0, 5.0, 1.0]),
+        ("p = box(1,1,1) | radial(4, r=2, axis=x)", [1.0, 5.0, 5.0]),
+        ("p = box(1,1,1) | radial(4, r=2, axis=\"Y\")", [5.0, 1.0, 5.0]),
+        ("p = box(1,1,1) | pattern_radial(4, 2, axis=\"xq\")", [1.0, 5.0, 5.0]),
+        ("p = box(0.4,0.4,3) | deform(\"twist\", angle=90)", [d, d, 3.0]),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=x, angle=90)", [3.0, d, d]),
+        ("p = box(0.4,3,0.4) | deform(\"twist\", \"Y\", 90)", [d, 3.0, d]),
+        ("p = box(3,0.4,0.4) | deform(\"twist\", axis=\"xq\", angle=90)", [3.0, d, d]),
+        ("p = box(2,0.4,0.4) | deform(\"curve\", [(0,0,0),(2,0,0)], \"x\")", [2.0, 0.4, 0.4]),
+        ("p = box(0.4,2,0.4) | deform(\"curve\", path=[(0,0,0),(0,2,0)], axis=y)", [0.4, 2.0, 0.4]),
+        ("p = box(0.4,0.4,2) | deform(\"curve\", path=[(0,0,0),(0,0,2)])", [0.4, 0.4, 2.0]),
+    ] {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        if let Err(e) = eval_script(&mut s, Dialect::Pipe, src) {
+            panic!("valid script rejected: {src} -> {e}");
+        }
+        let got = forma_core::MeshInvariants::compute(s.get_part("p").unwrap()).size;
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "{src} -> size {got:?}, want {want:?}");
+    }
+}
+
+#[test]
 fn compact_rejects_trailing_tokens_and_bad_enums() {
     for (src, needle) in [
         ("new a box 1 1 1\nmov a 1 2 3 4", "mov: unexpected trailing token '4'"),
