@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-forma-core = { path = "../forma-core" }
+forma-core = { path = "../forma-core", default-features = false }
 
 [lints]
 workspace = true

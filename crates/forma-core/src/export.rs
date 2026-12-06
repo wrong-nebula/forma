@@ -175,12 +175,15 @@ struct PackedGlbPrim {
     indices: Vec<u32>,
     bmin: [f32; 3],
     bmax: [f32; 3],
+    /// Mesh vertex of each exported vertex (filled for skinned meshes, which never weld two).
+    src: Vec<usize>,
 }
 
 /// Build per-material-group compacted, unconditionally welded triangle primitives with
 /// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
-fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
+/// With `skinned`, vertices are only welded within one mesh vertex so each keeps its influences.
+fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64, skinned: bool) -> Vec<PackedGlbPrim> {
     use std::collections::HashMap;
     let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
@@ -202,7 +205,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
     let corner_normals = mesh.compute_corner_normals();
 
-    type WeldKey = ([i64; 3], [i64; 3], [u32; 2]);
+    type WeldKey = ([i64; 3], [i64; 3], [u32; 2], usize);
     struct GroupBuilder {
         positions: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,
@@ -210,6 +213,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
         indices: Vec<u32>,
         bmin: [f32; 3],
         bmax: [f32; 3],
+        src: Vec<usize>,
         cache: HashMap<WeldKey, u32>,
     }
 
@@ -221,6 +225,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             indices: Vec::new(),
             bmin: [f32::INFINITY; 3],
             bmax: [f32::NEG_INFINITY; 3],
+            src: Vec::new(),
             cache: HashMap::new(),
         })
         .collect();
@@ -290,6 +295,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                         (n[2] as f64 * 1e4).round() as i64,
                     ],
                     uv_key,
+                    if skinned { vi } else { 0 },
                 );
                 let idx = *grp.cache.entry(key).or_insert_with(|| {
                     let id = grp.positions.len() as u32;
@@ -302,6 +308,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                     if let Some(uv) = uv_opt {
                         grp.uvs.push(uv);
                     }
+                    grp.src.push(vi);
                     id
                 });
                 tri_idx[slot] = idx;
@@ -324,6 +331,7 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             indices: g.indices,
             bmin: g.bmin,
             bmax: g.bmax,
+            src: g.src,
         })
         .collect()
 }
@@ -347,7 +355,8 @@ pub(crate) fn write_named_glb_bytes(
     name: &str,
 ) -> Result<Vec<u8>, String> {
     let has_mats = !mesh.materials.is_empty();
-    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit());
+    let skin = mesh.skin.as_ref().filter(|s| s.joints.len() == mesh.verts.len() && s.weights.len() == mesh.verts.len());
+    let prims = pack_glb_primitives(mesh, yup, unit.meters_per_unit(), skin.is_some());
     if prims.is_empty() {
         return Err("cannot export empty mesh to GLB".into());
     }
@@ -362,6 +371,7 @@ pub(crate) fn write_named_glb_bytes(
     let mut prims_json = String::new();
     let mut bv_idx = 0usize;
     let mut acc_idx = 0usize;
+    let mut prim_pos_acc: Vec<usize> = Vec::with_capacity(prims.len());
 
     for (k, p) in prims.iter().enumerate() {
         while (bin.len() & 3) != 0 {
@@ -419,6 +429,7 @@ pub(crate) fn write_named_glb_bytes(
         }
         let pos_bv = bv_idx;
         let pos_acc = acc_idx;
+        prim_pos_acc.push(pos_acc);
         let nrm_bv = bv_idx + 1;
         let nrm_acc = acc_idx + 1;
         bv_idx += 2;
@@ -480,32 +491,137 @@ pub(crate) fn write_named_glb_bytes(
         }
     }
 
+    // Embedded texture images (deduplicated by shared buffer), each in its own bufferView
+    let mut images: Vec<&crate::mesh::Texture> = Vec::new();
+    let mut mat_tex: Vec<[Option<usize>; 2]> = Vec::with_capacity(mesh.materials.len());
+    if has_mats {
+        for mat in &mesh.materials {
+            let mut slots = [None, None];
+            for (k, tex) in [&mat.base_color_tex, &mat.emissive_tex].into_iter().enumerate() {
+                if let Some(t) = tex {
+                    let pos = images.iter().position(|e| *e == t).unwrap_or_else(|| {
+                        images.push(t);
+                        images.len() - 1
+                    });
+                    slots[k] = Some(pos);
+                }
+            }
+            mat_tex.push(slots);
+        }
+    }
+    let mut image_views: Vec<(usize, usize)> = Vec::with_capacity(images.len()); // (byte_offset, byte_len)
+    for t in &images {
+        while (bin.len() & 3) != 0 {
+            bin.push(0);
+        }
+        image_views.push((bin.len(), t.data.len()));
+        bin.extend_from_slice(&t.data);
+    }
+    while (bin.len() & 3) != 0 {
+        bin.push(0);
+    }
+
+    // Skin: joints/weights per primitive, then the rig's nodes, skin and clips (after the images).
+    let rig_json = skin.map(|s| {
+        let srcs: Vec<&[usize]> = prims.iter().map(|p| p.src.as_slice()).collect();
+        crate::skin::write_gltf_rig(s, &srcs, &mut bin, bv_idx + images.len(), acc_idx, yup, unit.meters_per_unit(), name)
+    });
+
+    // Escaped JSON string contents (without the quotes), control characters included.
+    let json_str = |v: &str| {
+        let q = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        q[1..q.len() - 1].to_string()
+    };
+    let first_image_bv = bv_idx;
+    let mut images_json = String::new();
+    let mut textures_json = String::new();
+    let mut any_webp = false;
+    for (i, (t, &(off, len))) in images.iter().zip(image_views.iter()).enumerate() {
+        if i > 0 {
+            images_json.push(',');
+            textures_json.push(',');
+        }
+        bviews_json.push_str(&format!(r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, off, len));
+        images_json.push_str(&format!(
+            r#"{{"bufferView":{},"mimeType":"{}","name":"{}"}}"#,
+            first_image_bv + i,
+            json_str(&t.mime),
+            json_str(&t.name)
+        ));
+        if t.mime == "image/webp" {
+            any_webp = true;
+            textures_json.push_str(&format!(r#"{{"sampler":0,"extensions":{{"EXT_texture_webp":{{"source":{i}}}}}}}"#));
+        } else {
+            textures_json.push_str(&format!(r#"{{"sampler":0,"source":{i}}}"#));
+        }
+    }
+
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mats_json = if has_mats {
         let mats: Vec<serde_json::Value> = mesh
             .materials
             .iter()
-            .map(|mat| build_gltf_material(mat, &mut used_extensions))
+            .zip(&mat_tex)
+            .map(|(mat, &[base_img, emit_img])| {
+                let mut m = build_gltf_material(mat, &mut used_extensions);
+                if let Some(t) = base_img {
+                    m["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({ "index": t });
+                }
+                if let Some(t) = emit_img {
+                    m["emissiveTexture"] = serde_json::json!({ "index": t });
+                }
+                m
+            })
             .collect();
-        format!(r#","materials":{}"#, serde_json::Value::Array(mats))
+        let mut s = format!(r#","materials":{}"#, serde_json::Value::Array(mats));
+        if !images.is_empty() {
+            s.push_str(&format!(
+                r#","samplers":[{{"magFilter":9729,"minFilter":9987}}],"images":[{}],"textures":[{}]"#,
+                images_json, textures_json
+            ));
+        }
+        s
     } else {
         String::new()
     };
-    let exts_json = if used_extensions.is_empty() {
-        String::new()
-    } else {
+    if any_webp {
+        used_extensions.insert("EXT_texture_webp");
+    }
+    let mut ext_json = String::new();
+    if !used_extensions.is_empty() {
         let list: Vec<&str> = used_extensions.into_iter().collect();
-        format!(r#","extensionsUsed":{}"#, serde_json::json!(list))
-    };
+        ext_json = format!(r#","extensionsUsed":{}"#, serde_json::json!(list));
+    }
+    if any_webp {
+        ext_json.push_str(r#","extensionsRequired":["EXT_texture_webp"]"#);
+    }
+
+    let (mut scene_nodes, mut nodes_json, mut rig_tail) = ("[0]".to_string(), format!(r#"[{{"mesh":0,"name":{}}}]"#, serde_json::json!(name)), String::new());
+    if let Some(r) = &rig_json {
+        // Primitives have no UV accessor when their material group has no UVs, so find each
+        // primitive by its POSITION accessor rather than by a fixed accessor stride.
+        for (attrs, pos_acc) in r.attrs.iter().zip(&prim_pos_acc) {
+            let at = format!(r#"{{"POSITION":{pos_acc},"#);
+            prims_json = prims_json.replacen(&at, &format!(r#"{{"POSITION":{pos_acc}{attrs},"#), 1);
+        }
+        bviews_json.push_str(&r.bviews);
+        accs_json.push_str(&r.accs);
+        scene_nodes = r.scene_nodes.clone();
+        nodes_json = r.nodes.clone();
+        rig_tail = format!("{}{}", r.skins, r.anims);
+    }
 
     let yup_flag = if yup { "true" } else { "false" };
     let name_json = serde_json::json!(name);
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}}}],"meshes":[{{"name":{name_json},"primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}}{},"scene":0,"scenes":[{{"nodes":{}}}],"nodes":{},"meshes":[{{"name":{name_json},"primitives":[{}]}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
         yup_flag,
+        ext_json,
+        scene_nodes,
+        nodes_json,
         prims_json,
         mats_json,
-        exts_json,
+        rig_tail,
         bin.len(),
         bviews_json,
         accs_json,
@@ -532,8 +648,8 @@ pub(crate) fn write_named_glb_bytes(
     Ok(out)
 }
 
-/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing.
-/// Multiple nodes referencing the same `Arc<PolyMesh>` share a single glTF mesh buffer.
+/// Export several named parts as one glTF 2.0 scene (`.glb`). Textures, skins and animation
+/// clips are kept (see [`write_scene_glb_bytes_with_options`]).
 pub fn write_scene_glb_bytes(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
@@ -580,6 +696,11 @@ pub fn write_scene_glb_bytes_with_options(
     let k = unit.meters_per_unit();
     if nodes.is_empty() {
         return Err("cannot export empty scene to GLB".into());
+    }
+    // The instancing packer writes plain primitives; textured or rigged parts go through
+    // write_glb_bytes one by one so their images, skins and clips are kept.
+    if nodes.iter().any(|n| n.mesh.skin.is_some() || n.mesh.materials.iter().any(|m| m.base_color_tex.is_some() || m.emissive_tex.is_some())) {
+        return write_scene_glb_parts(nodes, unit, opts.yup);
     }
 
     let (prototypes, instances): (Vec<&std::sync::Arc<PolyMesh>>, Vec<DedupInstance<'_>>) =
@@ -631,7 +752,7 @@ pub fn write_scene_glb_bytes_with_options(
     for (pi, arc_mesh) in prototypes.iter().enumerate() {
         let mesh = arc_mesh.as_ref();
         let has_mats = !mesh.materials.is_empty();
-        let packed = pack_glb_primitives(mesh, opts.yup, k);
+        let packed = pack_glb_primitives(mesh, opts.yup, k, false);
         if packed.is_empty() {
             continue;
         }
@@ -1007,21 +1128,204 @@ pub fn write_scene_glb_bytes_with_options(
         root["extensionsUsed"] = serde_json::json!(list);
     }
 
-    let mut json_bytes = root.to_string().into_bytes();
-    while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+    Ok(glb_container(&root, &bin))
+}
 
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut out = Vec::with_capacity(total_len);
+
+/// Scene export for textured or rigged parts: each part goes through [`write_glb_bytes_with_unit`],
+/// so textures, emissive, skins and animation clips are kept, and the part documents are merged
+/// with every index re-based. Unskinned parts that share one `Arc<PolyMesh>` share one glTF mesh.
+/// A part with a non-identity transform gets a parent node carrying it. Group paths are not kept.
+fn write_scene_glb_parts(nodes: &[crate::instancing::SceneExportNode<'_>], unit: Unit, yup: bool) -> Result<Vec<u8>, String> {
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    const LISTS: [&str; 10] = ["nodes", "meshes", "accessors", "bufferViews", "materials", "textures", "images", "samplers", "skins", "animations"];
+    let mut lists: HashMap<&str, Vec<Value>> = LISTS.iter().map(|&k| (k, Vec::new())).collect();
+    let mut roots: Vec<usize> = Vec::new();
+    let (mut used, mut required): (BTreeSet<String>, BTreeSet<String>) = (BTreeSet::new(), BTreeSet::new());
+    let mut asset = Value::Null;
+    let mut bin: Vec<u8> = Vec::new();
+    let mut shared: HashMap<usize, usize> = HashMap::new();
+    let bump = |v: &mut Value, key: &str, off: usize| {
+        if let Some(i) = v.get(key).and_then(Value::as_u64) {
+            v[key] = json!(i as usize + off);
+        }
+    };
+    fn bump_textures(v: &mut Value, off: usize) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m.iter_mut() {
+                    if k.ends_with("Texture") {
+                        if let Some(i) = x.get("index").and_then(Value::as_u64) {
+                            x["index"] = json!(i as usize + off);
+                        }
+                    } else {
+                        bump_textures(x, off);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| bump_textures(x, off)),
+            _ => {}
+        }
+    }
+
+    for n in nodes {
+        let (name, arc_mesh) = (n.name, n.mesh);
+        let mesh = arc_mesh.as_ref();
+        if mesh.faces.is_empty() {
+            continue;
+        }
+        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
+        let mut part_roots: Vec<usize> = Vec::new();
+        if let Some(&mi) = shared.get(&ptr) {
+            let ni = lists["nodes"].len();
+            lists.get_mut("nodes").expect("every LISTS key is present").push(json!({"name": name, "mesh": mi}));
+            part_roots.push(ni);
+        } else {
+            let glb = write_glb_bytes_with_unit(mesh, yup, unit)?;
+            let jl = u32::from_le_bytes(glb[12..16].try_into().expect("4-byte slice")) as usize;
+            let mut doc: Value = serde_json::from_slice(&glb[20..20 + jl]).map_err(|e| e.to_string())?;
+            let bl = u32::from_le_bytes(glb[20 + jl..24 + jl].try_into().expect("4-byte slice")) as usize;
+            let part_bin = &glb[28 + jl..28 + jl + bl];
+            let off: HashMap<&str, usize> = LISTS.iter().map(|&k| (k, lists[k].len())).collect();
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let boff = bin.len();
+            bin.extend_from_slice(part_bin);
+            if asset.is_null() {
+                asset = doc["asset"].take();
+            }
+            for (key, set) in [("extensionsUsed", &mut used), ("extensionsRequired", &mut required)] {
+                for e in doc[key].as_array().into_iter().flatten() {
+                    set.insert(e.as_str().unwrap_or_default().to_string());
+                }
+            }
+            for &k in &LISTS {
+                let Some(items) = doc.get_mut(k).and_then(Value::as_array_mut) else { continue };
+                for mut it in items.drain(..) {
+                    match k {
+                        "nodes" => {
+                            bump(&mut it, "mesh", off["meshes"]);
+                            bump(&mut it, "skin", off["skins"]);
+                            if let Some(ch) = it.get_mut("children").and_then(Value::as_array_mut) {
+                                ch.iter_mut().for_each(|c| *c = json!(c.as_u64().unwrap_or(0) as usize + off["nodes"]));
+                            }
+                            if it.get("mesh").is_some() {
+                                it["name"] = json!(name);
+                            }
+                        }
+                        "meshes" => {
+                            it["name"] = json!(name);
+                            for p in it["primitives"].as_array_mut().into_iter().flatten() {
+                                for (_, a) in p["attributes"].as_object_mut().into_iter().flatten() {
+                                    *a = json!(a.as_u64().unwrap_or(0) as usize + off["accessors"]);
+                                }
+                                bump(p, "indices", off["accessors"]);
+                                bump(p, "material", off["materials"]);
+                            }
+                        }
+                        "accessors" => bump(&mut it, "bufferView", off["bufferViews"]),
+                        "bufferViews" => {
+                            let o = it.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            it["byteOffset"] = json!(o + boff);
+                            it["buffer"] = json!(0);
+                        }
+                        "materials" => bump_textures(&mut it, off["textures"]),
+                        "textures" => {
+                            bump(&mut it, "source", off["images"]);
+                            bump(&mut it, "sampler", off["samplers"]);
+                            for (_, e) in it.get_mut("extensions").and_then(Value::as_object_mut).into_iter().flatten() {
+                                bump(e, "source", off["images"]);
+                            }
+                        }
+                        "images" => bump(&mut it, "bufferView", off["bufferViews"]),
+                        "skins" => {
+                            bump(&mut it, "inverseBindMatrices", off["accessors"]);
+                            bump(&mut it, "skeleton", off["nodes"]);
+                            if let Some(js) = it.get_mut("joints").and_then(Value::as_array_mut) {
+                                js.iter_mut().for_each(|j| *j = json!(j.as_u64().unwrap_or(0) as usize + off["nodes"]));
+                            }
+                        }
+                        "animations" => {
+                            for c in it["channels"].as_array_mut().into_iter().flatten() {
+                                bump(&mut c["target"], "node", off["nodes"]);
+                            }
+                            for s in it["samplers"].as_array_mut().into_iter().flatten() {
+                                bump(s, "input", off["accessors"]);
+                                bump(s, "output", off["accessors"]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    lists.get_mut(k).expect("every LISTS key is present").push(it);
+                }
+            }
+            for r in doc["scenes"][0]["nodes"].as_array().into_iter().flatten() {
+                part_roots.push(r.as_u64().unwrap_or(0) as usize + off["nodes"]);
+            }
+            if mesh.skin.is_none() {
+                shared.insert(ptr, off["meshes"]);
+            }
+        }
+        if !n.trs.is_identity() {
+            let g = n.trs.to_gltf_space(yup, unit.meters_per_unit());
+            let mut node = json!({"name": format!("{name}_at"), "children": part_roots});
+            if g.has_translation() {
+                node["translation"] = json!(g.translation);
+            }
+            if g.has_rotation() {
+                node["rotation"] = json!(g.rotation);
+            }
+            if g.has_scale() {
+                node["scale"] = json!(g.scale);
+            }
+            let ni = lists["nodes"].len();
+            lists.get_mut("nodes").expect("every LISTS key is present").push(node);
+            roots.push(ni);
+        } else {
+            roots.extend(part_roots);
+        }
+    }
+    if roots.is_empty() {
+        return Err("scene had no non-empty meshes to export".into());
+    }
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let mut root = json!({"asset": asset, "scene": 0, "scenes": [{"nodes": roots}], "buffers": [{"byteLength": bin.len()}]});
+    for &k in &LISTS {
+        if !lists[k].is_empty() {
+            root[k] = json!(lists[k]);
+        }
+    }
+    if !used.is_empty() {
+        root["extensionsUsed"] = json!(used);
+    }
+    if !required.is_empty() {
+        root["extensionsRequired"] = json!(required);
+    }
+    Ok(glb_container(&root, &bin))
+}
+
+/// Wrap a glTF JSON document and its binary buffer as GLB bytes.
+fn glb_container(root: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+    let mut json_bytes = root.to_string().into_bytes();
+    while json_bytes.len() % 4 != 0 {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&0x46546C67u32.to_le_bytes());
     out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
     out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
     out.extend_from_slice(&json_bytes);
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    out.extend_from_slice(&bin);
-    Ok(out)
+    out.extend_from_slice(bin);
+    out
 }
 
 /// Export a PolyMesh to binary glTF 2.0 (.glb) with flat/smooth normals,
