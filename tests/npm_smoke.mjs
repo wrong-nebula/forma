@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -261,6 +261,14 @@ section(flange, 0.0)
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
 
+  // An invalid unit is discovered after stdin has been read and the WASM session opened.
+  const invalidUnit = spawnSync(process.execPath, [cli, "eval", "--json", "--unit", "invalid", "-"], {
+    input: "a = box(1,1,1)\n", encoding: "utf-8",
+  });
+  assert.equal(invalidUnit.status, 2, invalidUnit.stderr);
+  assert.match(invalidUnit.stderr, /^ERR: .*invalid/m);
+  assert.equal(invalidUnit.stdout, "", "usage errors are diagnostics on stderr even with --json");
+
   // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
   let strictFailCode = 0;
   try {
@@ -269,6 +277,14 @@ section(flange, 0.0)
     strictFailCode = err.status;
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
+
+  const strictJson = spawnSync(process.execPath, [cli, "eval", "--strict", "--json", "-"], {
+    input: "a = torus(0.5, 1)\n", encoding: "utf-8",
+  });
+  assert.equal(strictJson.status, 3, strictJson.stderr);
+  const strictError = JSON.parse(strictJson.stdout);
+  assert.equal(strictError.ok, false);
+  assert.match(strictError.error, /invariant violation/);
 
   let syntaxErrCode = 0;
   try {
