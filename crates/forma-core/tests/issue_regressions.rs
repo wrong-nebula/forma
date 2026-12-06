@@ -605,9 +605,26 @@ fn text3d_names_unsupported_characters() {
     for c in ["\u{e7}", "\u{e3}", "\u{f1}", "\u{20ac}"] {
         assert!(err.contains(c), "error must list {c}: {err}");
     }
-    assert!(make_text_3d("A!B", 0.5, 0.1, 1).unwrap_err().contains("'!'"));
+    assert!(make_text_3d("A~B", 0.5, 0.1, 1).unwrap_err().contains("'~'"));
     assert!(make_text_3d("AB", f64::NAN, 0.1, 1).is_err());
     assert!(make_text_3d("AB", 0.5, f64::INFINITY, 1).is_err());
+}
+
+#[test]
+fn text3d_punctuation_glyphs_are_watertight() {
+    use forma_core::MeshInvariants;
+    use forma_core::primitives::make_text_3d;
+    let symbols = "/,'!?()[]+=%#&;<>*$";
+    for c in symbols.chars() {
+        let m = make_text_3d(&c.to_string(), 0.7, 0.1, 1).unwrap_or_else(|e| panic!("{c}: {e}"));
+        let inv = MeshInvariants::compute(&m);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.volume > 0.0, "{c}: {inv:?}");
+    }
+    // A label mixing every class of character builds as one watertight part.
+    let label = make_text_3d("F/2.8 (1:1) 50% +/- 3*4=12 #1 & $5; <A> [B]? IT'S, OK!", 0.3, 0.05, 1)
+        .expect("mixed label");
+    let inv = MeshInvariants::compute(&label);
+    assert!(inv.watertight && inv.non_manifold_edges == 0, "{inv:?}");
 }
 
 #[test]

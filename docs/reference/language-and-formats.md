@@ -35,7 +35,7 @@ Authoritative specification for Forma's two modeling dialects, semantic selector
 | `loft` | `loft([(z, [(x, y), ...]), ...])` | Lofted solid between planar cross-sections at heights `z`. |
 | `thread` | `thread(r0, r1, pitch, turns)` | Helical screw thread solid (`r0`/`r_minor`, `r1`/`r_major`). |
 | `sweep` | `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` | Parallel-transport 3D rail sweep with optional taper and twist. |
-| `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias supported). |
+| `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias supported). 5x7 font: A-Z (lowercase renders as uppercase), 0-9, space and `- . _ : / , ' ! ? ( ) [ ] + = % # & ; < > * $`. |
 
 ## Core `Forma-Pipe` operators and queries
 
