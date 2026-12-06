@@ -571,8 +571,13 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let tris_a = mesh_tris(a);
     let tris_b = mesh_tris(b);
     let (d2, pa, pb) = closest_surfaces(&tris_a, &tris_b, &bbb);
+    // Contact means coincident surfaces within f64 round-off of the distance
+    // query, not a fixed absolute band. Round-off scales with part size, so the
+    // band must too: the previous 1e-5 cap reported real sub-1e-5 positive gaps
+    // on large parts as intersecting. 1e-12 relative is thousands of ulps below
+    // any modeling gap yet far above cancellation noise.
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
-    let contact_eps = (1e-5 * scale).min(1e-5);
+    let contact_eps = 1e-12 * scale;
     let contact_eps2 = contact_eps * contact_eps;
     let intersecting = d2 < contact_eps2 || (d2.is_finite() && bba.overlaps(&bbb, 0.0)
         && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
