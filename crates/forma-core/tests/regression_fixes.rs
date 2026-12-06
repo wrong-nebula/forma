@@ -555,3 +555,137 @@ fn test_concave_loft_alignment_hollow_loft_and_3d_sheet() {
     assert!(inv_p.signed_volume > 0.0);
     assert!(!has_self_intersections(&poncho));
 }
+
+#[test]
+fn track3_core_precision_selectors_import_step_materials_inset_and_scene() {
+    use forma_core::boolean::{boolean_op, check_self_intersections, BoolOp, OverlapCheck};
+    use forma_core::export::{export_mesh_bytes, write_step_bytes_with_unit};
+    use forma_core::import::read_stl_bytes;
+    use forma_core::invariants::MeshInvariants;
+    use forma_core::ops::{bevel_edges, extrude_faces, inset_faces};
+    use forma_core::primitives::{make_box, make_cylinder};
+    use forma_core::selector::{EdgeSelector, FaceSelector};
+    use forma_core::{Scene, Unit};
+
+    // 1. Far-from-origin signed_volume() & section_z() stay accurate
+    let mut far = make_box(2.0, 3.0, 4.0, 1);
+    far.translate(Vec3::new(1.0e6, -2.0e6, 3.0e6));
+    assert!((far.signed_volume() - 24.0).abs() < 1e-6);
+    let mut far_scene = Scene::new();
+    far_scene.set_part("far", far).unwrap();
+    let sec = far_scene.section_z("far", 3.0e6).unwrap();
+    assert!((sec.area - 6.0).abs() < 1e-6);
+
+    // 2. Scale-relative FaceSelector/EdgeSelector + uppercase CoordGt/CoordLt
+    let micro = make_box(1e-4, 1e-4, 1e-4, 1);
+    let top_faces = FaceSelector::MaxZ.select(&micro);
+    assert_eq!(top_faces.len(), 1);
+    assert!(micro.face_normal(top_faces[0]).z > 0.9);
+    let top_edges = EdgeSelector::TopRim.select(&micro);
+    assert_eq!(top_edges.len(), 4);
+    let upper_x = FaceSelector::CoordGt { axis: 'X', val: 0.0 }.select(&micro);
+    assert_eq!(upper_x.len(), 1);
+    let lower_y = FaceSelector::CoordLt { axis: 'Y', val: 0.0 }.select(&micro);
+    assert_eq!(lower_y.len(), 1);
+
+    // 3. Scale-relative import welding (micro-scale STL stays watertight) & STEP planarity
+    let micro_stl = export_mesh_bytes(&micro, "stl").unwrap();
+    let re_micro = read_stl_bytes(&micro_stl).unwrap();
+    let re_inv = MeshInvariants::compute(&re_micro);
+    assert!(re_inv.watertight && re_inv.non_manifold_edges == 0);
+    assert!((re_inv.volume - 1e-12).abs() < 1e-17);
+    let step_micro = write_step_bytes_with_unit(&micro, Unit::Meter).unwrap();
+    assert!(String::from_utf8_lossy(&step_micro).contains("CLOSED_SHELL"));
+
+    // 4. PreparedCsgA::new must not bleed slot-0 custom material onto uncolored B
+    let mut red = make_box(1.0, 1.0, 1.0, 1);
+    red.assign_material(
+        Material {
+            name: "red".into(),
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        },
+        None,
+    );
+    let mut plain = make_box(1.0, 1.0, 1.0, 2);
+    plain.translate(Vec3::new(0.5, 0.0, 0.0));
+    let merged = boolean_op(&red, &plain, BoolOp::Union, None, 3).unwrap();
+    assert_eq!(merged.materials.len(), 2);
+    assert!(merged.materials.iter().any(|m| m.name == "default"));
+
+    // 5. Merged coplanar inset_faces on a triangulated holed cap stays watertight & non-self-intersecting
+    let plate = make_box(4.0, 4.0, 1.0, 1);
+    let bore = make_cylinder(0.6, 2.0, 24, 2);
+    let holed = boolean_op(&plate, &bore, BoolOp::Difference, Some("bore"), 3).unwrap();
+    let inset_holed = inset_faces(&holed, &FaceSelector::Top, 0.25, -0.1, 4).unwrap();
+    let ins_inv = MeshInvariants::compute(&inset_holed);
+    assert!(ins_inv.watertight && ins_inv.non_manifold_edges == 0 && ins_inv.consistent_winding);
+    assert!(matches!(
+        check_self_intersections(&inset_holed, 200_000),
+        OverlapCheck::Clear
+    ));
+
+    // 6. Enriched 0-match selector errors include available tags & bbox
+    let e1 = extrude_faces(&plate, &FaceSelector::Tag("missing".into()), 0.5, None, 5).unwrap_err();
+    assert!(e1.contains("available tags:") && e1.contains("bbox:"), "{e1}");
+    let e2 = inset_faces(&plate, &FaceSelector::Tag("missing".into()), 0.1, 0.0, 6).unwrap_err();
+    assert!(e2.contains("available tags:") && e2.contains("bbox:"), "{e2}");
+    let e3 = bevel_edges(&plate, &EdgeSelector::Boundary, 0.1, 1, 7).unwrap_err();
+    assert!(e3.contains("available tags:") && e3.contains("bbox:"), "{e3}");
+
+    // 7. Vertical prism bevel preserves multi-material bore
+    let mut brass_plate = make_box(4.0, 4.0, 1.0, 1);
+    brass_plate.assign_material(
+        Material {
+            name: "brass".into(),
+            color: [0.85, 0.7, 0.25, 1.0],
+            ..Default::default()
+        },
+        None,
+    );
+    let mut black_bore = make_cylinder(0.5, 2.0, 24, 2);
+    black_bore.assign_material(
+        Material {
+            name: "black".into(),
+            color: [0.05, 0.05, 0.05, 1.0],
+            ..Default::default()
+        },
+        None,
+    );
+    let holed_mat = boolean_op(&brass_plate, &black_bore, BoolOp::Difference, Some("bore"), 3).unwrap();
+    let bev_mat = bevel_edges(&holed_mat, &EdgeSelector::Vertical, 0.25, 3, 4).unwrap();
+    assert!(bev_mat.materials.iter().any(|m| m.name == "brass"));
+    assert!(bev_mat.materials.iter().any(|m| m.name == "black"));
+    let has_black_face = bev_mat
+        .faces
+        .iter()
+        .any(|f| bev_mat.materials[f.mat_id as usize].name == "black");
+    assert!(has_black_face, "bore material must survive vertical bevel");
+
+    // 8. Scene axis validation & parts vs instances collision guard
+    let mut s = Scene::new();
+    assert!(s.add_cyl("bad_c", 1.0, 2.0, 16, Vec3::ZERO, 'w').is_err());
+    assert!(s.add_cone("bad_k", 1.0, 0.5, 2.0, 16, Vec3::ZERO, 'q').is_err());
+    s.add_box("p", 1.0, 1.0, 1.0, Vec3::ZERO).unwrap();
+    assert!(s
+        .add_instances(
+            "p",
+            make_box(1.0, 1.0, 1.0, 2),
+            vec![forma_core::instancing::Trs::from_translation(Vec3::ZERO)],
+            None,
+        )
+        .is_err());
+    s.add_instances(
+        "inst_only",
+        make_box(1.0, 1.0, 1.0, 3),
+        vec![forma_core::instancing::Trs::from_translation(Vec3::ZERO)],
+        None,
+    )
+    .unwrap();
+    assert!(s.add_box("inst_only", 1.0, 1.0, 1.0, Vec3::ZERO).is_err());
+
+    // 9. Flat shading uses .max(0.0) instead of .abs() on back-facing key light
+    let cube = make_box(1.0, 1.0, 1.0, 1);
+    let png = forma_core::render::render_view_png_bytes(&cube, 128, "iso").unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}

@@ -5,7 +5,7 @@
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::boolean::{boolean_op, BoolOp};
 use crate::curves::{
-    make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect,
+    make_extrude_2d_with_holes, poly_area_2d, pt_in_poly_2d, segs_properly_intersect,
     triangulate_polygon_with_holes_2d,
 };
 use crate::invariants::MeshInvariants;
@@ -16,6 +16,24 @@ use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
+
+fn zero_match_context(mesh: &PolyMesh) -> String {
+    let tags: Vec<String> = mesh.tag_histogram().into_keys().take(12).collect();
+    let tag_str = if tags.is_empty() {
+        "none".to_string()
+    } else {
+        tags.join(", ")
+    };
+    let bb = mesh.aabb();
+    if bb.is_valid() {
+        format!(
+            " (available tags: [{tag_str}]; bbox: min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3}))",
+            bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z
+        )
+    } else {
+        format!(" (available tags: [{tag_str}]; empty bbox)")
+    }
+}
 
 /// Extrude selected faces along their average normal (or explicit offset vector),
 /// replacing the selected patch with clean side walls and an extruded cap.
@@ -30,7 +48,10 @@ pub fn extrude_faces(
     sorted_selected.sort_unstable();
     sorted_selected.dedup();
     if sorted_selected.is_empty() {
-        return Err("extrude: face selector matched 0 faces".into());
+        return Err(format!(
+            "extrude: face selector matched 0 faces{}",
+            zero_match_context(mesh)
+        ));
     }
     let selected: HashSet<usize> = sorted_selected.iter().copied().collect();
     let avg_normal = if let Some(d) = dir {
@@ -184,9 +205,10 @@ fn extrude_inward_pocket(
     Ok(out)
 }
 
-/// Inset each selected face by a uniform border `amount` wide (every edge offset inward by
-/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
-/// Errors when the amount is not positive or does not fit the face.
+/// Inset selected faces (merging connected coplanar regions so triangulated caps with
+/// optional holes inset uniformly around their boundary loops) by a uniform border `amount`
+/// wide, optionally offsetting the inner cap along its normal by `depth`.
+/// Errors when the amount is not positive or does not fit the region.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -196,7 +218,10 @@ pub fn inset_faces(
 ) -> Result<PolyMesh, String> {
     let selected: Vec<usize> = sel.select(mesh);
     if selected.is_empty() {
-        return Err("inset: face selector matched 0 faces".into());
+        return Err(format!(
+            "inset: face selector matched 0 faces{}",
+            zero_match_context(mesh)
+        ));
     }
     if !amount.is_finite() || amount <= 0.0 {
         return Err(format!("inset: amount must be a finite distance > 0 (got {amount})"));
@@ -205,6 +230,64 @@ pub fn inset_faces(
         return Err(format!("inset: depth must be finite (got {depth})"));
     }
     let sel_set: HashSet<usize> = selected.iter().copied().collect();
+    let diag = mesh.aabb().size().len().max(1e-9);
+    let plane_tol = (1e-4 * diag).max(1e-8);
+
+    // Map directed edges of selected faces so adjacent coplanar selected faces merge cleanly.
+    let mut dir_edge_owner: HashMap<(usize, usize), usize> = HashMap::new();
+    for &fi in &selected {
+        let fv = &mesh.faces[fi].verts;
+        let n = fv.len();
+        if n < 3 || mesh.face_normal(fi).len_sq() < 0.5 {
+            return Err(format!("inset: face {fi} is degenerate (zero area or < 3 verts)"));
+        }
+        for i in 0..n {
+            let e = (fv[i], fv[(i + 1) % n]);
+            if dir_edge_owner.insert(e, fi).is_some() {
+                return Err("inset: selected faces have non-manifold duplicate edge".into());
+            }
+        }
+    }
+
+    // Group selected faces into connected coplanar components.
+    let mut visited: HashSet<usize> = HashSet::with_capacity(selected.len());
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for &seed in &selected {
+        if !visited.insert(seed) {
+            continue;
+        }
+        let n_seed = mesh.face_normal(seed);
+        let p_seed = mesh.verts[mesh.faces[seed].verts[0]];
+        let mut comp = vec![seed];
+        let mut queue = std::collections::VecDeque::from([seed]);
+        while let Some(fi) = queue.pop_front() {
+            let fv = &mesh.faces[fi].verts;
+            let n = fv.len();
+            for i in 0..n {
+                let rev = (fv[(i + 1) % n], fv[i]);
+                let Some(&nb) = dir_edge_owner.get(&rev) else {
+                    continue;
+                };
+                if visited.contains(&nb) {
+                    continue;
+                }
+                if mesh.face_normal(nb).dot(n_seed) <= 0.9999 {
+                    continue;
+                }
+                let coplanar = mesh.faces[nb]
+                    .verts
+                    .iter()
+                    .all(|&vi| (mesh.verts[vi] - p_seed).dot(n_seed).abs() <= plane_tol);
+                if coplanar {
+                    visited.insert(nb);
+                    comp.push(nb);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        components.push(comp);
+    }
+
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
     out.materials = mesh.materials.clone();
@@ -215,37 +298,122 @@ pub fn inset_faces(
     for (fi, f) in mesh.faces.iter().enumerate() {
         if !sel_set.contains(&fi) {
             out.faces.push(f.clone());
+        }
+    }
+
+    for comp in components {
+        inset_coplanar_component(mesh, &comp, amount, depth, op_id, &mut out)?;
+    }
+    out.compact_unused_verts();
+    out.ensure_outward_winding();
+    Ok(out)
+}
+
+fn inset_coplanar_component(
+    mesh: &PolyMesh,
+    comp: &[usize],
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+    out: &mut PolyMesh,
+) -> Result<(), String> {
+    let mut n_sum = Vec3::ZERO;
+    for &fi in comp {
+        n_sum += mesh.face_normal(fi) * mesh.face_area(fi);
+    }
+    let nrm = n_sum.normalized();
+    if nrm.len_sq() < 0.5 {
+        return Err("inset: selected region has degenerate normal".into());
+    }
+
+    // Collect boundary directed edges of this coplanar component.
+    let mut comp_edges: HashMap<(usize, usize), u16> = HashMap::new();
+    for &fi in comp {
+        let f = &mesh.faces[fi];
+        let n = f.verts.len();
+        for i in 0..n {
+            comp_edges.insert((f.verts[i], f.verts[(i + 1) % n]), f.mat_id);
+        }
+    }
+    let mut boundary: Vec<(usize, usize, u16)> = comp_edges
+        .iter()
+        .filter(|(&(u, v), _)| !comp_edges.contains_key(&(v, u)))
+        .map(|(&(u, v), &mat_id)| (u, v, mat_id))
+        .collect();
+    boundary.sort_unstable();
+    if boundary.is_empty() {
+        return Err("inset: selected region is closed and has no boundary to inset".into());
+    }
+
+    let mut next_edge: HashMap<usize, (usize, u16)> = HashMap::with_capacity(boundary.len());
+    for &(u, v, mat_id) in &boundary {
+        if next_edge.insert(u, (v, mat_id)).is_some() {
+            return Err("inset: selected region has a non-simple pinch vertex on its boundary".into());
+        }
+    }
+
+    let mut visited_u: HashSet<usize> = HashSet::with_capacity(boundary.len());
+    let mut loops: Vec<Vec<(usize, u16)>> = Vec::new();
+    for &(start_u, _, _) in &boundary {
+        if visited_u.contains(&start_u) {
             continue;
         }
-        let nrm = mesh.face_normal(fi);
-        let n = f.verts.len();
-        // True polygon offset: every edge moves inward by `amount` in the face plane, so the
-        // border is `amount` wide on every side (mitered corners).
-        let mut edge_dir: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
-        let mut edge_len: SmallVec<[f64; 4]> = SmallVec::with_capacity(n);
+        let mut loop_v = Vec::new();
+        let mut cur = start_u;
+        while visited_u.insert(cur) {
+            let Some(&(nxt, mat_id)) = next_edge.get(&cur) else {
+                return Err("inset: selected region has an open boundary".into());
+            };
+            loop_v.push((cur, mat_id));
+            cur = nxt;
+        }
+        if cur != start_u || loop_v.len() < 3 {
+            return Err("inset: selected region boundary did not form a valid closed loop".into());
+        }
+        loops.push(loop_v);
+    }
+
+    let origin = mesh.verts[loops[0][0].0];
+    let ref_up = if nrm.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let tu = ref_up.cross(nrm).normalized();
+    let tv = nrm.cross(tu).normalized();
+    let project_2d = |p: Vec3| -> (f64, f64) {
+        let d = p - origin;
+        (d.dot(tu), d.dot(tv))
+    };
+
+    struct LoopOffset {
+        orig_verts: Vec<(usize, u16)>,
+        inner_verts: Vec<usize>,
+        inner_2d: Vec<(f64, f64)>,
+        orig_area: f64,
+    }
+
+    let mut offset_loops: Vec<LoopOffset> = Vec::with_capacity(loops.len());
+    for loop_v in loops {
+        let n = loop_v.len();
+        let mut edge_dir: Vec<Vec3> = Vec::with_capacity(n);
+        let mut edge_len: Vec<f64> = Vec::with_capacity(n);
         for i in 0..n {
-            let e = mesh.verts[f.verts[(i + 1) % n]] - mesh.verts[f.verts[i]];
-            // Keep the direction in the face plane (faces may be slightly non-planar).
+            let e = mesh.verts[loop_v[(i + 1) % n].0] - mesh.verts[loop_v[i].0];
             let e = e - nrm * e.dot(nrm);
             let l = e.len();
-            if n < 3 || !l.is_finite() || l < 1e-12 || nrm.len_sq() < 0.5 {
-                return Err(format!("inset: face {fi} is degenerate (zero-length edge or zero area)"));
+            if !l.is_finite() || l < 1e-12 {
+                return Err("inset: selected region has a degenerate boundary edge".into());
             }
             edge_dir.push(e / l);
             edge_len.push(l);
         }
-        // Per-unit-amount displacement of each corner (miter of its two edge offsets).
-        let mut corner: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
+        let mut corner: Vec<Vec3> = Vec::with_capacity(n);
         for i in 0..n {
             let n_prev = nrm.cross(edge_dir[(i + n - 1) % n]);
             let n_next = nrm.cross(edge_dir[i]);
             let denom = 1.0 + n_prev.dot(n_next);
             if denom < 1e-6 {
-                return Err(format!("inset: face {fi} has a corner that folds back on itself; it cannot be offset"));
+                return Err("inset: selected region has a corner that folds back on itself; it cannot be offset".into());
             }
             corner.push((n_prev + n_next) / denom);
         }
-        // Each edge shrinks linearly with the amount; the first edge to reach zero sets the limit.
         let mut max_amount = f64::INFINITY;
         for i in 0..n {
             let rate = (corner[(i + 1) % n] - corner[i]).dot(edge_dir[i]);
@@ -255,37 +423,122 @@ pub fn inset_faces(
         }
         if amount >= max_amount * (1.0 - 1e-9) {
             return Err(format!(
-                "inset: amount {amount} does not fit face {fi} (a uniform border on it must be narrower than {max_amount:.6})"
+                "inset: amount {amount} does not fit selected region (a uniform border on it must be narrower than {max_amount:.6})"
             ));
         }
 
-        let mut inner_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for (i, &vi) in f.verts.iter().enumerate() {
-            let p = mesh.verts[vi];
-            let np = p + corner[i] * amount + nrm * depth;
+        let orig_2d: Vec<(f64, f64)> = loop_v.iter().map(|&(vi, _)| project_2d(mesh.verts[vi])).collect();
+        let orig_area = poly_area_2d(&orig_2d);
+        let mut inner_verts = Vec::with_capacity(n);
+        let mut inner_2d = Vec::with_capacity(n);
+        for (i, &(vi, _)) in loop_v.iter().enumerate() {
+            let np = mesh.verts[vi] + corner[i] * amount + nrm * depth;
+            inner_2d.push(project_2d(np));
             inner_verts.push(out.add_vert(np));
         }
-        // Rim quads
+        if poly_has_self_intersection_2d(&inner_2d) {
+            return Err(format!(
+                "inset: amount {amount} causes boundary self-intersection on selected region"
+            ));
+        }
+        let inner_area = poly_area_2d(&inner_2d);
+        if orig_area > 0.0 && inner_area <= 1e-12 * orig_area {
+            return Err(format!("inset: amount {amount} collapses outer boundary"));
+        }
+        if orig_area < 0.0 && inner_area >= -1e-12 * orig_area.abs() {
+            return Err(format!("inset: amount {amount} inverts hole boundary"));
+        }
+        offset_loops.push(LoopOffset {
+            orig_verts: loop_v,
+            inner_verts,
+            inner_2d,
+            orig_area,
+        });
+    }
+
+    let mut outer_opt: Option<&LoopOffset> = None;
+    let mut holes: Vec<&LoopOffset> = Vec::new();
+    for lo in &offset_loops {
+        if lo.orig_area > 0.0 {
+            if outer_opt.is_some() {
+                return Err("inset: selected region has disconnected outer boundaries".into());
+            }
+            outer_opt = Some(lo);
+        } else {
+            holes.push(lo);
+        }
+    }
+    let outer = outer_opt.ok_or_else(|| "inset: selected region has no outer boundary".to_string())?;
+    for h in &holes {
+        if !loops_disjoint_and_contained(&outer.inner_2d, &h.inner_2d) {
+            return Err(format!(
+                "inset: amount {amount} collides with hole boundary on selected region"
+            ));
+        }
+    }
+    for i in 0..holes.len() {
+        for j in (i + 1)..holes.len() {
+            let a = &holes[i].inner_2d;
+            let b = &holes[j].inner_2d;
+            let crosses = (0..a.len()).any(|ei| {
+                let a0 = a[ei];
+                let a1 = a[(ei + 1) % a.len()];
+                (0..b.len()).any(|ej| segs_properly_intersect(a0, a1, b[ej], b[(ej + 1) % b.len()]))
+            });
+            if crosses || pt_in_poly_2d(b[0], a) || pt_in_poly_2d(a[0], b) {
+                return Err(format!(
+                    "inset: amount {amount} causes hole borders to overlap on selected region"
+                ));
+            }
+        }
+    }
+
+    for lo in &offset_loops {
+        let n = lo.orig_verts.len();
         for i in 0..n {
             let j = (i + 1) % n;
             let rim_fi = out.add_face(
-                smallvec![f.verts[i], f.verts[j], inner_verts[j], inner_verts[i]],
+                smallvec![
+                    lo.orig_verts[i].0,
+                    lo.orig_verts[j].0,
+                    lo.inner_verts[j],
+                    lo.inner_verts[i]
+                ],
                 op_id,
                 Some("rim"),
             );
-            out.faces[rim_fi].mat_id = f.mat_id;
+            out.faces[rim_fi].mat_id = lo.orig_verts[i].1;
         }
-        // Inner face
-        let mut inner_tags = f.tags.clone();
-        if !inner_tags.iter().any(|t| t == "inner") {
-            inner_tags.push("inner".into());
-        }
-        let inner_fi = out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
-        out.faces[inner_fi].mat_id = f.mat_id;
     }
-    out.compact_unused_verts();
-    out.ensure_outward_winding();
-    Ok(out)
+
+    let first_face = &mesh.faces[comp[0]];
+    let mut inner_tags = first_face.tags.clone();
+    if !inner_tags.iter().any(|t| t == "inner") {
+        inner_tags.push("inner".into());
+    }
+    if comp.len() == 1 && holes.is_empty() {
+        let inner_fi = out.add_face_with_tags(
+            SmallVec::from_vec(outer.inner_verts.clone()),
+            op_id,
+            Some(first_face.lineage),
+            &inner_tags,
+        );
+        out.faces[inner_fi].mat_id = first_face.mat_id;
+    } else {
+        let hole_pairs: Vec<crate::curves::HoleLoop2d> = holes
+            .iter()
+            .map(|h| (h.inner_2d.clone(), h.inner_verts.clone()))
+            .collect();
+        let tris = triangulate_polygon_with_holes_2d(&outer.inner_2d, &outer.inner_verts, &hole_pairs);
+        if tris.is_empty() {
+            return Err("inset: failed to triangulate inset cap".into());
+        }
+        for [a, b, c] in tris {
+            let fi = out.add_face_with_tags(smallvec![a, b, c], op_id, None, &inner_tags);
+            out.faces[fi].mat_id = first_face.mat_id;
+        }
+    }
+    Ok(())
 }
 
 /// Exact polyhedral edge bevel supporting:
@@ -324,7 +577,10 @@ pub fn bevel_edges_with_warning(
     let segments = clamped_segs;
     let edges = sel.select(mesh);
     if edges.is_empty() {
-        return Err("bevel: edge selector matched 0 edges".into());
+        return Err(format!(
+            "bevel: edge selector matched 0 edges{}",
+            zero_match_context(mesh)
+        ));
     }
 
     let join_warnings = |ws: Vec<String>| -> Option<String> {
@@ -900,12 +1156,78 @@ fn try_bevel_vertical_prism(
     fillet_cyls.extend(collect_z_cylinder_surfaces(mesh));
     tag_matching_curved_surfaces(&mut res, &fillet_cyls);
     res.tag_all_faces("bevel");
-    if mesh.materials.len() == 1 {
-        res.assign_material(mesh.materials[0].clone(), None);
-    }
     res.smooth_angle_deg = mesh.smooth_angle_deg;
     res.weighted_normals = mesh.weighted_normals;
+    let res = preserve_vertical_prism_materials(mesh, &poly, res, op_id);
     Some((res, min_clamped_d))
+}
+
+fn is_convex_ccw_2d(poly: &[(f64, f64)]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let c = poly[(i + 2) % n];
+        let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
+        if cross < -1e-9 {
+            return false;
+        }
+    }
+    true
+}
+
+fn preserve_vertical_prism_materials(
+    src: &PolyMesh,
+    outer: &[(f64, f64)],
+    mut res: PolyMesh,
+    op_id: u32,
+) -> PolyMesh {
+    if src.materials.is_empty() || src.faces.is_empty() {
+        return res;
+    }
+    let base_mat = src.faces[0].mat_id;
+    if !src.faces.iter().any(|f| f.mat_id != base_mat) {
+        res.materials = src.materials.clone();
+        for f in &mut res.faces {
+            f.mat_id = base_mat;
+        }
+        return res;
+    }
+    res.materials = src.materials.clone();
+    for rf in 0..res.faces.len() {
+        let rc = res.face_centroid(rf);
+        let rn = res.face_normal(rf);
+        let mut best_mat = base_mat;
+        let mut best_score = f64::INFINITY;
+        for sf in 0..src.faces.len() {
+            let dot = rn.dot(src.face_normal(sf));
+            let d2 = (src.face_centroid(sf) - rc).len_sq();
+            let penalty = if dot > 0.7 {
+                0.0
+            } else if dot > 0.2 {
+                1e3
+            } else {
+                1e6
+            };
+            let score = penalty + d2;
+            if score < best_score {
+                best_score = score;
+                best_mat = src.faces[sf].mat_id;
+            }
+        }
+        res.faces[rf].mat_id = best_mat;
+    }
+    if is_convex_ccw_2d(outer) {
+        if let Ok(intersected) = boolean_op(src, &res, BoolOp::Intersect, None, op_id) {
+            if !intersected.faces.is_empty() {
+                return intersected;
+            }
+        }
+    }
+    res
 }
 
 type ZPrismRing = (Vec<(f64, f64)>, f64);
@@ -2422,12 +2744,38 @@ pub fn shell_solid(
 
 /// Mirror a mesh across the X=0, Y=0, or Z=0 plane, optionally unioning with the original.
 pub fn mirror_mesh(mesh: &PolyMesh, axis: char, union_with_orig: bool, op_id: u32) -> Result<PolyMesh, String> {
+    mirror_mesh_at(mesh, axis, 0.0, union_with_orig, op_id)
+}
+
+/// Mirror a mesh across the `axis = at` plane, optionally unioning with the original.
+pub fn mirror_mesh_at(
+    mesh: &PolyMesh,
+    axis: char,
+    at: f64,
+    union_with_orig: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !at.is_finite() {
+        return Err(format!("mirror plane position must be finite (got {at})"));
+    }
+    let shift = match axis.to_ascii_lowercase() {
+        'x' => Vec3::new(at, 0.0, 0.0),
+        'y' => Vec3::new(0.0, at, 0.0),
+        'z' => Vec3::new(0.0, 0.0, at),
+        _ => return Err(format!("invalid mirror axis '{axis}' (use x, y, z)")),
+    };
     let mut m = mesh.clone();
+    if at != 0.0 {
+        m.translate(-shift);
+    }
     match axis.to_ascii_lowercase() {
         'x' => m.scale(Vec3::new(-1.0, 1.0, 1.0)),
         'y' => m.scale(Vec3::new(1.0, -1.0, 1.0)),
         'z' => m.scale(Vec3::new(1.0, 1.0, -1.0)),
-        _ => return Err(format!("invalid mirror axis '{axis}' (use x, y, z)")),
+        _ => unreachable!(),
+    }
+    if at != 0.0 {
+        m.translate(shift);
     }
     if union_with_orig {
         boolean_op(mesh, &m, BoolOp::Union, Some("mirror"), op_id)
@@ -2457,6 +2805,18 @@ pub fn array_linear_bounded(
     max_faces: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    array_linear_ex_bounded(mesh, count, step, union_all, false, max_faces, op_id)
+}
+
+pub fn array_linear_ex_bounded(
+    mesh: &PolyMesh,
+    count: usize,
+    step: Vec3,
+    union_all: bool,
+    center: bool,
+    max_faces: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if count == 0 {
         return Err("array count must be >= 1".into());
     }
@@ -2465,13 +2825,21 @@ pub fn array_linear_bounded(
     if count > MAX_TOTAL {
         return Err(format!("array count {count} exceeds limit ({MAX_TOTAL})"));
     }
+    let origin_offset = if center && count > 1 {
+        step * (-0.5 * (count - 1) as f64)
+    } else {
+        Vec3::ZERO
+    };
     let mut acc = mesh.clone();
+    if origin_offset != Vec3::ZERO {
+        acc.translate(origin_offset);
+    }
     let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
-    inst_bbs.push(mesh.aabb());
+    inst_bbs.push(acc.aabb());
     let mut csg_unions = 0usize;
     for i in 1..count {
         let mut inst = mesh.clone();
-        inst.translate(step * (i as f64));
+        inst.translate(origin_offset + step * (i as f64));
         let ibb = inst.aabb();
         if union_all && inst_bbs.iter().any(|b| b.overlaps(&ibb, 1e-5)) {
             csg_unions += 1;

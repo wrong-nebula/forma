@@ -1497,6 +1497,8 @@ fn append_step_solids(
         vp_ids.push(vpid);
     }
 
+    let diag = mesh.aabb().size().len().max(1e-9);
+    let planarity_tol = 1e-6 * diag;
     let mut planar_faces: Vec<(usize, Vec<usize>, u16)> = Vec::with_capacity(mesh.faces.len());
     for (shell_id, shell) in shells.iter().enumerate() {
         for &fi in &shell.faces {
@@ -1515,7 +1517,7 @@ fn append_step_solids(
                 .iter()
                 .map(|&vi| (mesh.verts[vi] - p0).dot(fnrm).abs())
                 .fold(0.0_f64, f64::max);
-            if fnrm.len_sq() >= 0.5 && max_dev <= 1e-6 {
+            if fnrm.len_sq() >= 0.5 && max_dev <= planarity_tol {
                 planar_faces.push((shell_id, f.verts.to_vec(), f.mat_id));
             } else {
                 for [a, b, c] in mesh.triangulate_face(fi) {

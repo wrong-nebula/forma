@@ -18,12 +18,11 @@ fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     }
 }
 
-fn weld_key(v: Vec3) -> (i64, i64, i64) {
-    (
-        (v.x * 1e5).round() as i64,
-        (v.y * 1e5).round() as i64,
-        (v.z * 1e5).round() as i64,
-    )
+fn weld_mesh_scale(mesh: &mut PolyMesh) {
+    let diag = mesh.aabb().size().len();
+    if diag.is_finite() && diag > 0.0 {
+        mesh.weld_and_clean((1e-6 * diag).max(1e-12));
+    }
 }
 
 /// Import a Wavefront `.obj` mesh from bytes (supports `v`, `f`, `v/vt/vn`, negative indices, n-gons).
@@ -34,7 +33,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
     let mut raw_verts: Vec<Vec3> = Vec::new();
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let mut vert_map: HashMap<usize, usize> = HashMap::new();
 
     for line in text.lines() {
         let l = line.split('#').next().unwrap_or("").trim();
@@ -77,7 +76,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     return Err(format!("OBJ vertex index {raw_idx} out of range"));
                 }
                 let p = raw_verts[vi];
-                let mapped = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                let mapped = *vert_map.entry(vi).or_insert_with(|| mesh.add_vert(p));
                 if face_verts.last().copied() != Some(mapped) {
                     face_verts.push(mapped);
                 }
@@ -90,6 +89,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             }
         }
     }
+    weld_mesh_scale(&mut mesh);
     if mesh.faces.is_empty() {
         return Err("OBJ contained no valid faces".into());
     }
@@ -107,7 +107,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
         let n_tris = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
         if n_tris > 0 && n_tris <= MAX_IMPORT_FACES && 84 + n_tris * 50 == bytes.len() {
             let mut mesh = PolyMesh::new();
-            let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_tris);
+            mesh.verts.reserve(n_tris * 3);
             for i in 0..n_tris {
                 let base = 84 + i * 50 + 12; // skip normal (12 bytes)
                 let mut tri = [0usize; 3];
@@ -119,13 +119,13 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                         return Err("STL contains non-finite vertex".into());
                     }
-                    let p = Vec3::new(x, y, z);
-                    *slot = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                    *slot = mesh.add_vert(Vec3::new(x, y, z));
                 }
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
                     mesh.add_face(SmallVec::from_slice(&tri), 0, Some("imported"));
                 }
             }
+            weld_mesh_scale(&mut mesh);
             if mesh.faces.is_empty() {
                 return Err("binary STL contained no valid triangles".into());
             }
@@ -137,7 +137,6 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     // Fallback: ASCII STL
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
     let mut mesh = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut cur: Vec<usize> = Vec::with_capacity(3);
     for line in text.lines() {
         let l = line.trim();
@@ -149,8 +148,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err("ASCII STL contains non-finite vertex".into());
             }
-            let p = Vec3::new(x, y, z);
-            let vi = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+            let vi = mesh.add_vert(Vec3::new(x, y, z));
             cur.push(vi);
             if cur.len() == 3 {
                 if mesh.faces.len() >= MAX_IMPORT_FACES {
@@ -163,6 +161,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             }
         }
     }
+    weld_mesh_scale(&mut mesh);
     if mesh.faces.is_empty() {
         return Err("STL contained no valid triangles".into());
     }
@@ -550,7 +549,6 @@ fn read_glb_geometry(
     }
 
     let mut out = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
 
     let mut parts = Vec::new();
@@ -619,7 +617,7 @@ fn read_glb_geometry(
                 } else {
                     wp_raw
                 };
-                let vi = *weld.entry(weld_key(wp)).or_insert_with(|| out.add_vert(wp));
+                let vi = out.add_vert(wp);
                 local_v.push(vi);
             }
 
@@ -760,6 +758,7 @@ fn read_glb_geometry(
             }
         }
         if separate_parts {
+            weld_mesh_scale(&mut out);
             if !out.faces.is_empty() {
                 let fallback = format!("part_{}", parts.len() + 1);
                 let base = name.filter(|name| !name.is_empty()).unwrap_or(&fallback);
@@ -774,13 +773,15 @@ fn read_glb_geometry(
             } else {
                 out = PolyMesh::new();
             }
-            weld.clear();
             mat_map.clear();
         }
     }
-    if !separate_parts && !out.faces.is_empty() {
-        ensure_outward_winding_if_closed(&mut out);
-        parts.push((String::new(), out));
+    if !separate_parts {
+        weld_mesh_scale(&mut out);
+        if !out.faces.is_empty() {
+            ensure_outward_winding_if_closed(&mut out);
+            parts.push((String::new(), out));
+        }
     }
     if parts.is_empty() {
         return Err(if separate_parts { "GLB contained no visual triangle meshes" } else { "GLB contained no triangle meshes" }.into());

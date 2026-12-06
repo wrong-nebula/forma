@@ -33,11 +33,18 @@ enum Tok {
     RBracket,
     Comma,
     Eq,
+    EqEq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
     Pipe,
     Plus,
     Minus,
     Star,
     Slash,
+    Percent,
     Newline,
     Eof,
 }
@@ -54,11 +61,18 @@ impl Tok {
             Tok::RBracket => "']'".into(),
             Tok::Comma => "','".into(),
             Tok::Eq => "'='".into(),
+            Tok::EqEq => "'=='".into(),
+            Tok::Neq => "'!='".into(),
+            Tok::Lt => "'<'".into(),
+            Tok::Le => "'<='".into(),
+            Tok::Gt => "'>'".into(),
+            Tok::Ge => "'>='".into(),
             Tok::Pipe => "'|'".into(),
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
             Tok::Slash => "'/'".into(),
+            Tok::Percent => "'%'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
         }
@@ -122,12 +136,47 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '[' => { depth += 1; out.push((Tok::LBracket, line)); i += 1; }
             ']' => { depth -= 1; out.push((Tok::RBracket, line)); i += 1; }
             ',' => { out.push((Tok::Comma, line)); i += 1; }
-            '=' => { out.push((Tok::Eq, line)); i += 1; }
+            '=' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '!' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push((Tok::Neq, line));
+                    i += 2;
+                } else {
+                    return Err(format!("line {line}: unexpected character '!'"));
+                }
+            }
+            '<' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push((Tok::Le, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Lt, line));
+                    i += 1;
+                }
+            }
+            '>' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    out.push((Tok::Ge, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Gt, line));
+                    i += 1;
+                }
+            }
             '|' => { out.push((Tok::Pipe, line)); i += 1; }
             '+' => { out.push((Tok::Plus, line)); i += 1; }
             '-' => { out.push((Tok::Minus, line)); i += 1; }
             '*' => { out.push((Tok::Star, line)); i += 1; }
             '/' => { out.push((Tok::Slash, line)); i += 1; }
+            '%' => { out.push((Tok::Percent, line)); i += 1; }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
             '"' | '\'' => {
                 let q = c;
@@ -206,6 +255,12 @@ impl Val {
         match self {
             Val::Str(s) => Ok(s.as_str()),
             _ => Err(format!("{ctx}: expected string")),
+        }
+    }
+    fn as_vec2(&self, ctx: &str) -> Result<(f64, f64), String> {
+        match self {
+            Val::List(v) if v.len() == 2 => Ok((v[0].as_num(ctx)?, v[1].as_num(ctx)?)),
+            _ => Err(format!("{ctx}: expected 2-tuple (x, y)")),
         }
     }
     fn as_vec3(&self, ctx: &str) -> Result<Vec3, String> {
@@ -349,6 +404,100 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
 }
 
+fn val_eq(a: &Val, b: &Val, ctx: &str) -> Result<bool, String> {
+    match (a, b) {
+        (Val::Num(x), Val::Num(y)) => Ok(*x == *y),
+        (Val::Bool(x), Val::Bool(y)) => Ok(*x == *y),
+        (Val::Str(x), Val::Str(y)) => Ok(x == y),
+        (Val::List(xs), Val::List(ys)) => {
+            if xs.len() != ys.len() {
+                return Ok(false);
+            }
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if !val_eq(x, y, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(format!("{ctx}: cannot compare incompatible values with '=='/'!='")),
+    }
+}
+
+fn eval_cmp_vals(lhs: &Val, op: &Tok, rhs: &Val, ctx: &str) -> Result<bool, String> {
+    match op {
+        Tok::EqEq => val_eq(lhs, rhs, ctx),
+        Tok::Neq => val_eq(lhs, rhs, ctx).map(|b| !b),
+        Tok::Lt => Ok(lhs.as_num(ctx)? < rhs.as_num(ctx)?),
+        Tok::Le => Ok(lhs.as_num(ctx)? <= rhs.as_num(ctx)?),
+        Tok::Gt => Ok(lhs.as_num(ctx)? > rhs.as_num(ctx)?),
+        Tok::Ge => Ok(lhs.as_num(ctx)? >= rhs.as_num(ctx)?),
+        _ => Err(format!("{ctx}: unsupported comparison operator")),
+    }
+}
+
+fn pts2_to_val(pts: Vec<(f64, f64)>) -> Val {
+    Val::List(
+        pts.into_iter()
+            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
+            .collect(),
+    )
+}
+
+fn extract_vec3_transform(
+    pos: &[Val],
+    kw: &HashMap<String, Val>,
+    axes: [&[&str]; 3],
+    default: Vec3,
+    uniform_scalar_splat: bool,
+    ctx: &str,
+) -> Result<Vec3, String> {
+    let find_kw = |keys: &[&str]| -> Result<Option<f64>, String> {
+        let mut found = None;
+        for &k in keys {
+            if let Some(v) = kw.get(k) {
+                if found.is_some() {
+                    return Err(format!("{ctx}: duplicate axis keyword '{k}'"));
+                }
+                found = Some(v.as_num(ctx)?);
+            }
+        }
+        Ok(found)
+    };
+    let kx = find_kw(axes[0])?;
+    let ky = find_kw(axes[1])?;
+    let kz = find_kw(axes[2])?;
+    let has_kw = kx.is_some() || ky.is_some() || kz.is_some();
+
+    if pos.len() == 1 && matches!(pos[0], Val::List(_)) {
+        if has_kw {
+            return Err(format!("{ctx}: cannot mix 3-tuple and axis keywords"));
+        }
+        return pos[0].as_vec3(ctx);
+    }
+
+    if uniform_scalar_splat && !has_kw {
+        let sx = pos.first().ok_or_else(|| format!("{ctx}: missing scale"))?.as_num(ctx)?;
+        let sy = pos.get(1).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(sx);
+        let sz = pos.get(2).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(sy);
+        return Ok(Vec3::new(sx, sy, sz));
+    }
+
+    let axis_val = |idx: usize, kv: Option<f64>, def: f64| -> Result<f64, String> {
+        match (pos.get(idx), kv) {
+            (Some(_), Some(_)) => Err(format!("{ctx}: axis passed both positionally and by keyword")),
+            (Some(v), None) => v.as_num(ctx),
+            (None, Some(k)) => Ok(k),
+            (None, None) => Ok(def),
+        }
+    };
+    Ok(Vec3::new(
+        axis_val(0, kx, default.x)?,
+        axis_val(1, ky, default.y)?,
+        axis_val(2, kz, default.z)?,
+    ))
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let ab: Vec<char> = a.chars().collect();
     let bb: Vec<char> = b.chars().collect();
@@ -432,6 +581,11 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "sweep" => 2,
         "text3d" | "text" => 3,
         "gear" => 5,
+        "floor" | "ceil" => 1,
+        "round" | "pow" => 2,
+        "min" | "max" => return None,
+        "rect" | "poly" | "slot" => 4,
+        "circle" => 3,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 2,
         _ => return None,
@@ -488,9 +642,11 @@ fn check_positional_slots(n: usize, slots: &[&str], kw: &HashMap<String, Val>, c
 
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
-    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
+    "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear",
+    "rect", "circle", "poly", "slot",
+    "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "pow",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -558,14 +714,22 @@ fn is_bare_selector_kw(id: &str) -> bool {
 fn is_builtin_name(name: &str) -> bool {
     CALL_NAMES.contains(&name)
         || PIPE_OP_NAMES.contains(&name)
-        || matches!(name, "def" | "for" | "in" | "range")
+        || matches!(name, "def" | "for" | "in" | "if" | "range" | "and" | "or" | "not")
         || is_reserved_constant(name)
 }
 
 fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad"
+        | "floor" | "ceil" => &["x"],
+        "round" => &["x", "n", "digits"],
+        "pow" => &["x", "y", "base", "exp"],
+        "min" | "max" => &[],
         "atan2" => &["y", "x"],
+        "rect" => &["w", "width", "sx", "x", "h", "height", "sy", "y", "r", "radius", "segs", "segments", "center", "at"],
+        "circle" => &["r", "radius", "segs", "segments", "sides", "center", "at"],
+        "poly" => &["r", "radius", "sides", "n", "segs", "segments", "center", "at", "rot", "angle"],
+        "slot" => &["len", "length", "l", "w", "width", "segs", "segments", "rot", "angle", "center", "at"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -606,7 +770,10 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
-        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
+        "move" | "translate" => &["x", "y", "z", "dx", "dy", "dz"],
+        "rot" | "rotate" => &["x", "y", "z", "rx", "ry", "rz"],
+        "scale" => &["x", "y", "z", "sx", "sy", "sz"],
+        "align_z0" | "flat" => &[],
         "color" => &["alpha", "opacity", "a", "faces", "tag"],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
@@ -628,8 +795,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "faces",
             "tag",
         ],
-        "mirror" => &["axis", "union"],
-        "pattern_linear" | "array" => &["count", "n", "step", "union"],
+        "mirror" => &["axis", "at", "union"],
+        "pattern_linear" | "array" => &["count", "n", "step", "union", "center"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
         "smooth" => &["angle", "weighted"],
@@ -811,6 +978,11 @@ impl<'a> Parser<'a> {
                 self.scene
                     .set_part("result", m)
                     .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                if let Some(grp) = self.pending_group.take() {
+                    self.scene
+                        .set_part_group("result", grp)
+                        .map_err(|e| format!("line {stmt_line}: {e}"))?;
+                }
             }
         }
         Ok(())
@@ -940,7 +1112,7 @@ impl<'a> Parser<'a> {
     fn parse_pipe(&mut self) -> Result<Val, String> {
         self.enter()?;
         let res = (|| {
-            let mut cur = self.parse_add()?;
+            let mut cur = self.parse_or()?;
             while matches!(self.peek(), Tok::Pipe) {
                 self.bump();
                 let line = self.line();
@@ -957,6 +1129,105 @@ impl<'a> Parser<'a> {
         })();
         self.leave();
         res
+    }
+
+    fn skip_logical_rhs(&mut self, stop_on_and: bool) {
+        let mut p_depth = 0usize;
+        let mut b_depth = 0usize;
+        while self.pos < self.toks.len() {
+            let t = self.peek();
+            if p_depth == 0 && b_depth == 0 {
+                let stop = matches!(
+                    t,
+                    Tok::Eof | Tok::Newline | Tok::Comma | Tok::RParen | Tok::RBracket | Tok::Pipe
+                ) || matches!(t, Tok::Ident(s) if s == "for" || s == "if" || s == "or" || (stop_on_and && s == "and"));
+                if stop {
+                    break;
+                }
+            }
+            match t {
+                Tok::LParen => p_depth += 1,
+                Tok::RParen => p_depth = p_depth.saturating_sub(1),
+                Tok::LBracket => b_depth += 1,
+                Tok::RBracket => b_depth = b_depth.saturating_sub(1),
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    fn parse_or(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), Tok::Ident(s) if s == "or") {
+            let line = self.line();
+            self.bump();
+            let ctx = format!("line {line}: 'or'");
+            if lhs.as_bool(&ctx)? {
+                self.skip_logical_rhs(false);
+                lhs = Val::Bool(true);
+            } else {
+                let rhs = self.parse_and()?;
+                lhs = Val::Bool(rhs.as_bool(&ctx)?);
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Val, String> {
+        let mut lhs = self.parse_not()?;
+        while matches!(self.peek(), Tok::Ident(s) if s == "and") {
+            let line = self.line();
+            self.bump();
+            let ctx = format!("line {line}: 'and'");
+            if !lhs.as_bool(&ctx)? {
+                self.skip_logical_rhs(true);
+                lhs = Val::Bool(false);
+            } else {
+                let rhs = self.parse_not()?;
+                lhs = Val::Bool(rhs.as_bool(&ctx)?);
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<Val, String> {
+        if matches!(self.peek(), Tok::Ident(s) if s == "not") {
+            self.enter()?;
+            let line = self.line();
+            self.bump();
+            let v = self.parse_not();
+            self.leave();
+            let b = v?.as_bool(&format!("line {line}: 'not'"))?;
+            Ok(Val::Bool(!b))
+        } else {
+            self.parse_cmp()
+        }
+    }
+
+    fn parse_cmp(&mut self) -> Result<Val, String> {
+        let first = self.parse_add()?;
+        if !matches!(
+            self.peek(),
+            Tok::EqEq | Tok::Neq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+        ) {
+            return Ok(first);
+        }
+        let mut prev = first;
+        let mut all_ok = true;
+        while matches!(
+            self.peek(),
+            Tok::EqEq | Tok::Neq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+        ) {
+            let line = self.line();
+            let op = self.bump();
+            let rhs = self.parse_add()?;
+            let ctx = format!("line {line}: comparison");
+            if all_ok {
+                all_ok = eval_cmp_vals(&prev, &op, &rhs, &ctx)?;
+            }
+            prev = rhs;
+        }
+        Ok(Val::Bool(all_ok))
     }
 
     fn parse_add(&mut self) -> Result<Val, String> {
@@ -976,14 +1247,19 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash) {
+        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = match op {
+                Tok::Star => a * b,
+                Tok::Slash => a / b,
+                Tok::Percent => a % b,
+                _ => unreachable!(),
+            };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
@@ -1018,6 +1294,7 @@ impl<'a> Parser<'a> {
                 }
                 let first = self.parse_pipe()?;
                 if matches!(self.peek(), Tok::Comma) {
+                    let saved_grp = self.pending_group.take();
                     let mut items = vec![first];
                     while matches!(self.peek(), Tok::Comma) {
                         self.bump();
@@ -1026,6 +1303,7 @@ impl<'a> Parser<'a> {
                         }
                         items.push(self.parse_pipe()?);
                     }
+                    self.pending_group = saved_grp;
                     self.expect(&Tok::RParen)?;
                     Ok(Val::List(items))
                 } else {
@@ -1037,17 +1315,22 @@ impl<'a> Parser<'a> {
                 if let Some(for_pos) = self.find_list_comp_for() {
                     return self.parse_list_comp(self.pos, for_pos, line);
                 }
-                let mut items = Vec::new();
-                while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                    items.push(self.parse_pipe()?);
-                    if matches!(self.peek(), Tok::Comma) {
-                        self.bump();
-                    } else {
-                        break;
+                let saved_grp = self.pending_group.take();
+                let res = (|| {
+                    let mut items = Vec::new();
+                    while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
+                        items.push(self.parse_pipe()?);
+                        if matches!(self.peek(), Tok::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
                     }
-                }
-                self.expect(&Tok::RBracket)?;
-                Ok(Val::List(items))
+                    self.expect(&Tok::RBracket)?;
+                    Ok(Val::List(items))
+                })();
+                self.pending_group = saved_grp;
+                res
             }
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
@@ -1121,102 +1404,246 @@ impl<'a> Parser<'a> {
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
-        self.pos = for_pos + 1; // past 'for'
-        let var_name = match self.bump() {
-            Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
-            other => {
-                return Err(format!(
-                    "{ctx}: expected loop variable name after 'for', got {}",
-                    other.describe()
-                ))
+        struct CompClause {
+            var_name: String,
+            range_start: usize,
+            range_end: usize,
+            conds: Vec<(usize, usize)>,
+        }
+
+        self.pos = for_pos;
+        let mut clauses: Vec<CompClause> = Vec::new();
+        while matches!(self.peek(), Tok::Ident(s) if s == "for") {
+            self.bump(); // 'for'
+            let var_name = match self.bump() {
+                Tok::Ident(s)
+                    if !matches!(
+                        s.as_str(),
+                        "for" | "in" | "if" | "def" | "and" | "or" | "not"
+                    ) && !is_reserved_constant(&s) =>
+                {
+                    s
+                }
+                other => {
+                    return Err(format!(
+                        "{ctx}: expected loop variable name after 'for', got {}",
+                        other.describe()
+                    ))
+                }
+            };
+            match self.bump() {
+                Tok::Ident(ref s) if s == "in" => {}
+                other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
             }
-        };
-        match self.bump() {
-            Tok::Ident(ref s) if s == "in" => {}
-            other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
+            match self.bump() {
+                Tok::Ident(ref s) if s == "range" => {}
+                other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
+            }
+            self.expect(&Tok::LParen)?;
+            let range_start = self.pos;
+            let mut p_depth = 1usize;
+            while p_depth > 0 {
+                match self.peek() {
+                    Tok::Eof => return Err(format!("{ctx}: unclosed range(...) in list comprehension")),
+                    Tok::LParen => {
+                        p_depth += 1;
+                        self.bump();
+                    }
+                    Tok::RParen => {
+                        p_depth -= 1;
+                        if p_depth > 0 {
+                            self.bump();
+                        }
+                    }
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+            let range_end = self.pos;
+            self.expect(&Tok::RParen)?;
+
+            let mut conds: Vec<(usize, usize)> = Vec::new();
+            while matches!(self.peek(), Tok::Ident(s) if s == "if") {
+                self.bump(); // 'if'
+                let cond_start = self.pos;
+                let mut cp_depth = 0usize;
+                let mut cb_depth = 0usize;
+                while self.pos < self.toks.len() {
+                    let t = self.peek();
+                    if cp_depth == 0 && cb_depth == 0 {
+                        let stop = matches!(t, Tok::Eof | Tok::RBracket)
+                            || matches!(t, Tok::Ident(s) if s == "for" || s == "if");
+                        if stop {
+                            break;
+                        }
+                    }
+                    match t {
+                        Tok::LParen => cp_depth += 1,
+                        Tok::RParen => cp_depth = cp_depth.saturating_sub(1),
+                        Tok::LBracket => cb_depth += 1,
+                        Tok::RBracket => cb_depth = cb_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    self.bump();
+                }
+                let cond_end = self.pos;
+                if cond_start == cond_end {
+                    return Err(format!("{ctx}: missing condition after 'if'"));
+                }
+                conds.push((cond_start, cond_end));
+            }
+            clauses.push(CompClause {
+                var_name,
+                range_start,
+                range_end,
+                conds,
+            });
         }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
-        }
-        let (r_pos, r_kw) = self.parse_call_args()?;
-        if !r_kw.is_empty() {
-            return Err(format!("{ctx}: range() accepts positional arguments only"));
-        }
-        let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
-            2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                1i64,
-            ),
-            3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
-            ),
-            n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
-        };
-        if step == 0 {
-            return Err(format!("{ctx}: range() step must not be 0"));
+
+        if clauses.is_empty() {
+            return Err(format!("{ctx}: expected 'for' clause"));
         }
         self.expect(&Tok::RBracket)?;
         let after_bracket = self.pos;
 
-        let count_i64: i64 = if step > 0 {
-            if stop <= start {
+        let saved_grp = self.pending_group.take();
+        let mut out = Vec::new();
+
+        fn eval_clauses(
+            p: &mut Parser<'_>,
+            body_start: usize,
+            for_pos: usize,
+            clauses: &[CompClause],
+            ci: usize,
+            out: &mut Vec<Val>,
+            ctx: &str,
+        ) -> Result<(), String> {
+            let cl = &clauses[ci];
+            p.pos = cl.range_start;
+            let mut r_pos = Vec::new();
+            while p.pos < cl.range_end {
+                if let Tok::Ident(_) = p.peek() {
+                    if p.pos + 1 < cl.range_end && matches!(p.toks[p.pos + 1].0, Tok::Eq) {
+                        return Err(format!("{ctx}: range() accepts positional arguments only"));
+                    }
+                }
+                r_pos.push(p.parse_pipe()?);
+                if p.pos < cl.range_end {
+                    p.expect(&Tok::Comma)?;
+                }
+            }
+            if p.pos != cl.range_end {
+                return Err(format!(
+                    "line {}: unexpected {} in range()",
+                    p.line(),
+                    p.peek().describe()
+                ));
+            }
+            let (start, stop, step) = match r_pos.len() {
+                1 => (0i64, whole_int(r_pos[0].as_num(ctx)?, ctx)?, 1i64),
+                2 => (
+                    whole_int(r_pos[0].as_num(ctx)?, ctx)?,
+                    whole_int(r_pos[1].as_num(ctx)?, ctx)?,
+                    1i64,
+                ),
+                3 => (
+                    whole_int(r_pos[0].as_num(ctx)?, ctx)?,
+                    whole_int(r_pos[1].as_num(ctx)?, ctx)?,
+                    whole_int(r_pos[2].as_num(ctx)?, ctx)?,
+                ),
+                n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
+            };
+            if step == 0 {
+                return Err(format!("{ctx}: range() step must not be 0"));
+            }
+            let count_i64: i64 = if step > 0 {
+                if stop <= start {
+                    0
+                } else {
+                    (stop - start + step - 1) / step
+                }
+            } else if stop >= start {
                 0
             } else {
-                (stop - start + step - 1) / step
+                (start - stop + (-step) - 1) / (-step)
+            };
+            if count_i64 as usize > MAX_COMP_ITERS {
+                return Err(format!(
+                    "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
+                ));
             }
-        } else if stop >= start {
-            0
-        } else {
-            (start - stop + (-step) - 1) / (-step)
-        };
-        if count_i64 as usize > MAX_COMP_ITERS {
-            return Err(format!(
-                "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
-            ));
-        }
-        let count = count_i64 as usize;
+            let count = count_i64 as usize;
 
-        let prev_var = self.vars.get(&var_name).cloned();
-        let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
-                self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
-                    return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
-                    ));
+            let prev_var = p.vars.get(&cl.var_name).cloned();
+            let loop_res: Result<(), String> = (|| {
+                for idx in 0..count {
+                    p.comp_steps += 1;
+                    if p.comp_steps > MAX_TOTAL_COMP_STEPS {
+                        return Err(format!(
+                            "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
+                        ));
+                    }
+                    let cur_val = start + (idx as i64) * step;
+                    p.vars.insert(cl.var_name.clone(), Val::Num(cur_val as f64));
+                    let mut passed = true;
+                    for &(cs, ce) in &cl.conds {
+                        p.pos = cs;
+                        let cv = p.parse_pipe()?;
+                        if p.pos != ce {
+                            return Err(format!(
+                                "line {}: unexpected {} in 'if' condition",
+                                p.line(),
+                                p.peek().describe()
+                            ));
+                        }
+                        if !cv.as_bool(ctx)? {
+                            passed = false;
+                            break;
+                        }
+                    }
+                    if !passed {
+                        continue;
+                    }
+                    if ci + 1 < clauses.len() {
+                        eval_clauses(p, body_start, for_pos, clauses, ci + 1, out, ctx)?;
+                    } else {
+                        if out.len() >= MAX_TOTAL_COMP_STEPS {
+                            return Err(format!(
+                                "{ctx}: list comprehension output length exceeds limit ({MAX_TOTAL_COMP_STEPS})"
+                            ));
+                        }
+                        p.pos = body_start;
+                        let item = p.parse_pipe()?;
+                        if p.pos != for_pos {
+                            return Err(format!(
+                                "line {}: unexpected {} before 'for' in list comprehension",
+                                p.line(),
+                                p.peek().describe()
+                            ));
+                        }
+                        out.push(item);
+                    }
                 }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
-                self.pos = body_start;
-                let item = self.parse_pipe()?;
-                if self.pos != for_pos {
-                    return Err(format!(
-                        "line {}: unexpected {} before 'for' in list comprehension",
-                        self.line(),
-                        self.peek().describe()
-                    ));
-                }
-                out.push(item);
-            }
-            Ok(out)
-        })();
+                Ok(())
+            })();
 
-        match prev_var {
-            Some(v) => {
-                self.vars.insert(var_name, v);
+            match prev_var {
+                Some(v) => {
+                    p.vars.insert(cl.var_name.clone(), v);
+                }
+                None => {
+                    p.vars.remove(&cl.var_name);
+                }
             }
-            None => {
-                self.vars.remove(&var_name);
-            }
+            loop_res
         }
+
+        let eval_res = eval_clauses(self, body_start, for_pos, &clauses, 0, &mut out, &ctx);
+        self.pending_group = saved_grp;
         self.pos = after_bracket;
-        Ok(Val::List(eval_res?))
+        eval_res?;
+        Ok(Val::List(out))
     }
 
     fn eval_macro_call(
@@ -1264,8 +1691,11 @@ impl<'a> Parser<'a> {
                 } else if let Some(v) = kw.get(&param.name) {
                     v.clone()
                 } else if let Some((d_start, d_end)) = param.default_range {
+                    let saved_grp = self.pending_group.take();
                     self.pos = d_start;
-                    let v = self.parse_pipe()?;
+                    let v = self.parse_pipe();
+                    self.pending_group = saved_grp;
+                    let v = v?;
                     if self.pos != d_end {
                         return Err(format!(
                             "line {}: unexpected {} in default value for parameter '{}'",
@@ -1315,22 +1745,39 @@ impl<'a> Parser<'a> {
 
     fn parse_call_args_named(&mut self) -> Result<ParsedCallArgs, String> {
         self.expect(&Tok::LParen)?;
-        let mut pos_args = Vec::new();
-        let mut kw_args = HashMap::new();
-        let mut names = ArgNames::default();
-        while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
-            if let Tok::Ident(k) = self.peek().clone() {
-                if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
-                    self.bump();
-                    self.bump();
-                    let arg_start = self.pos;
-                    let v = self.parse_pipe()?;
-                    if self.pos == arg_start + 1 {
-                        if let Tok::Ident(ref id) = self.toks[arg_start].0 {
-                            names.kw.insert(k.clone(), id.clone());
+        let saved_grp = self.pending_group.take();
+        let res = (|| {
+            let mut pos_args = Vec::new();
+            let mut kw_args = HashMap::new();
+            let mut names = ArgNames::default();
+            while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
+                if let Tok::Ident(k) = self.peek().clone() {
+                    if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
+                        self.bump();
+                        self.bump();
+                        let arg_start = self.pos;
+                        let v = self.parse_pipe()?;
+                        if self.pos == arg_start + 1 {
+                            if let Tok::Ident(ref id) = self.toks[arg_start].0 {
+                                names.kw.insert(k.clone(), id.clone());
+                            }
                         }
+                        kw_args.insert(k, v);
+                    } else {
+                        let arg_start = self.pos;
+                        let v = self.parse_pipe()?;
+                        let arg_name = if self.pos == arg_start + 1 {
+                            if let Tok::Ident(ref id) = self.toks[arg_start].0 {
+                                Some(id.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        pos_args.push(v);
+                        names.pos.push(arg_name);
                     }
-                    kw_args.insert(k, v);
                 } else {
                     let arg_start = self.pos;
                     let v = self.parse_pipe()?;
@@ -1346,29 +1793,17 @@ impl<'a> Parser<'a> {
                     pos_args.push(v);
                     names.pos.push(arg_name);
                 }
-            } else {
-                let arg_start = self.pos;
-                let v = self.parse_pipe()?;
-                let arg_name = if self.pos == arg_start + 1 {
-                    if let Tok::Ident(ref id) = self.toks[arg_start].0 {
-                        Some(id.clone())
-                    } else {
-                        None
-                    }
+                if matches!(self.peek(), Tok::Comma) {
+                    self.bump();
                 } else {
-                    None
-                };
-                pos_args.push(v);
-                names.pos.push(arg_name);
+                    break;
+                }
             }
-            if matches!(self.peek(), Tok::Comma) {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        self.expect(&Tok::RParen)?;
-        Ok((pos_args, kw_args, names))
+            self.expect(&Tok::RParen)?;
+            Ok((pos_args, kw_args, names))
+        })();
+        self.pending_group = saved_grp;
+        res
     }
 
     fn eval_call(
@@ -1434,6 +1869,184 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_degrees(), "deg")?)),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "floor" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.floor(), &ctx)?)),
+            "ceil" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.ceil(), &ctx)?)),
+            "round" => {
+                let x = get_num(0, "x", None)?;
+                let digits = kw
+                    .get("n")
+                    .or_else(|| kw.get("digits"))
+                    .or_else(|| pos.get(1))
+                    .map(|v| whole_int(v.as_num(&ctx)?, &ctx))
+                    .transpose()?;
+                let r = if let Some(d) = digits {
+                    let d = d.clamp(-12, 12) as i32;
+                    let factor = 10_f64.powi(d);
+                    (x * factor).round() / factor
+                } else {
+                    x.round()
+                };
+                return Ok(Val::Num(check_finite(r, &ctx)?));
+            }
+            "pow" => {
+                let base = get_num_any(0, &["x", "base"], None)?;
+                let exp = get_num_any(1, &["y", "exp"], None)?;
+                return Ok(Val::Num(check_finite(base.powf(exp), &ctx)?));
+            }
+            "min" | "max" => {
+                let vals: Vec<f64> = if pos.len() == 1 {
+                    if let Val::List(items) = &pos[0] {
+                        if items.is_empty() {
+                            return Err(format!("{ctx}: list argument must not be empty"));
+                        }
+                        items.iter().map(|v| v.as_num(&ctx)).collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        vec![pos[0].as_num(&ctx)?]
+                    }
+                } else if pos.is_empty() {
+                    return Err(format!("{ctx}: expected at least 1 argument"));
+                } else {
+                    pos.iter().map(|v| v.as_num(&ctx)).collect::<Result<Vec<_>, _>>()?
+                };
+                for &v in &vals {
+                    check_finite(v, &ctx)?;
+                }
+                let best = vals
+                    .into_iter()
+                    .reduce(if name == "min" { f64::min } else { f64::max })
+                    .ok_or_else(|| format!("{ctx}: empty input"))?;
+                return Ok(Val::Num(best));
+            }
+            "rect" => {
+                let w = get_num_any(0, &["w", "width", "sx", "x"], None)?;
+                let h = get_num_any(1, &["h", "height", "sy", "y"], None)?;
+                let r = get_num_any(2, &["r", "radius"], Some(0.0))?;
+                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(8.0))?, &ctx)?;
+                let (cx, cy) = kw
+                    .get("center")
+                    .or_else(|| kw.get("at"))
+                    .map(|v| v.as_vec2(&ctx))
+                    .transpose()?
+                    .unwrap_or((0.0, 0.0));
+                if !w.is_finite() || !h.is_finite() || !r.is_finite() || !cx.is_finite() || !cy.is_finite() || w <= 1e-9 || h <= 1e-9 || r < 0.0 {
+                    return Err(format!("{ctx}: requires positive w, h and r >= 0 (w={w}, h={h}, r={r})"));
+                }
+                let hw = w * 0.5;
+                let hh = h * 0.5;
+                if r <= 1e-9 {
+                    return Ok(pts2_to_val(vec![
+                        (cx - hw, cy - hh),
+                        (cx + hw, cy - hh),
+                        (cx + hw, cy + hh),
+                        (cx - hw, cy + hh),
+                    ]));
+                }
+                let rc = r.min(hw - 1e-9).min(hh - 1e-9);
+                let cs = segs.clamp(1, 64);
+                let corners = [
+                    (cx + hw - rc, cy - hh + rc, -PI * 0.5),
+                    (cx + hw - rc, cy + hh - rc, 0.0),
+                    (cx - hw + rc, cy + hh - rc, PI * 0.5),
+                    (cx - hw + rc, cy - hh + rc, PI),
+                ];
+                let mut pts = Vec::with_capacity(4 * (cs + 1));
+                for &(ox, oy, a0) in &corners {
+                    for s in 0..=cs {
+                        let a = a0 + (PI * 0.5) * (s as f64 / cs as f64);
+                        pts.push((ox + rc * a.cos(), oy + rc * a.sin()));
+                    }
+                }
+                return Ok(pts2_to_val(pts));
+            }
+            "circle" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                let segs = whole_count(get_num_any(1, &["segs", "segments", "sides"], Some(32.0))?, &ctx)?;
+                let (cx, cy) = kw
+                    .get("center")
+                    .or_else(|| kw.get("at"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_vec2(&ctx))
+                    .transpose()?
+                    .unwrap_or((0.0, 0.0));
+                if !r.is_finite() || !cx.is_finite() || !cy.is_finite() || r <= 1e-9 {
+                    return Err(format!("{ctx}: requires positive radius (r={r})"));
+                }
+                warn_if_clamped(self.scene, "circle", "segs", segs, 3, 256);
+                let segs = segs.clamp(3, 256);
+                let pts = (0..segs)
+                    .map(|k| {
+                        let a = 2.0 * PI * (k as f64) / (segs as f64);
+                        (cx + r * a.cos(), cy + r * a.sin())
+                    })
+                    .collect();
+                return Ok(pts2_to_val(pts));
+            }
+            "poly" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                let sides = whole_count(get_num_any(1, &["sides", "n", "segs", "segments"], Some(6.0))?, &ctx)?;
+                let (cx, cy) = kw
+                    .get("center")
+                    .or_else(|| kw.get("at"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_vec2(&ctx))
+                    .transpose()?
+                    .unwrap_or((0.0, 0.0));
+                let rot_deg = get_num_any(3, &["rot", "angle"], Some(0.0))?;
+                if !r.is_finite() || !cx.is_finite() || !cy.is_finite() || !rot_deg.is_finite() || r <= 1e-9 {
+                    return Err(format!("{ctx}: requires positive radius (r={r})"));
+                }
+                warn_if_clamped(self.scene, "poly", "sides", sides, 3, 256);
+                let sides = sides.clamp(3, 256);
+                let a0 = rot_deg.to_radians();
+                let pts = (0..sides)
+                    .map(|k| {
+                        let a = a0 + 2.0 * PI * (k as f64) / (sides as f64);
+                        (cx + r * a.cos(), cy + r * a.sin())
+                    })
+                    .collect();
+                return Ok(pts2_to_val(pts));
+            }
+            "slot" => {
+                let len = get_num_any(0, &["len", "length", "l"], None)?;
+                let w = get_num_any(1, &["w", "width"], None)?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(16.0))?, &ctx)?;
+                let rot_deg = get_num_any(3, &["rot", "angle"], Some(0.0))?;
+                let (cx, cy) = kw
+                    .get("center")
+                    .or_else(|| kw.get("at"))
+                    .map(|v| v.as_vec2(&ctx))
+                    .transpose()?
+                    .unwrap_or((0.0, 0.0));
+                if !len.is_finite() || !w.is_finite() || !rot_deg.is_finite() || !cx.is_finite() || !cy.is_finite() || w <= 1e-9 || len < w - 1e-9 {
+                    return Err(format!("{ctx}: requires positive len >= w (len={len}, w={w})"));
+                }
+                let r = w * 0.5;
+                let half_flat = ((len - w) * 0.5).max(0.0);
+                let cs = segs.clamp(3, 128);
+                let (sr, cr) = rot_deg.to_radians().sin_cos();
+                let mut pts: Vec<(f64, f64)> = Vec::with_capacity(2 * cs + 2);
+                let mut push_local = |lx: f64, ly: f64| {
+                    let p = (cx + lx * cr - ly * sr, cy + lx * sr + ly * cr);
+                    if pts
+                        .last()
+                        .is_none_or(|&(px, py)| (px - p.0).hypot(py - p.1) > 1e-11)
+                    {
+                        pts.push(p);
+                    }
+                };
+                for s in 0..=cs {
+                    let a = -PI * 0.5 + PI * (s as f64 / cs as f64);
+                    push_local(half_flat + r * a.cos(), r * a.sin());
+                }
+                for s in 0..=cs {
+                    let a = PI * 0.5 + PI * (s as f64 / cs as f64);
+                    push_local(-half_flat + r * a.cos(), r * a.sin());
+                }
+                if pts.len() >= 2 && (pts[0].0 - pts[pts.len() - 1].0).hypot(pts[0].1 - pts[pts.len() - 1].1) <= 1e-11 {
+                    pts.pop();
+                }
+                return Ok(pts2_to_val(pts));
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
@@ -1669,12 +2282,19 @@ impl<'a> Parser<'a> {
                     .map(|s| s.trim_start_matches('_'))
                     .filter(|s| !s.is_empty())
                     .unwrap_or("inst");
-                let inst_name = kw
-                    .get("name")
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or(default_name)
-                    .to_string();
+                let inst_name = if let Some(v) = kw.get("name") {
+                    v.as_str(&ctx)?.to_string()
+                } else if self.scene.get_part(default_name).is_ok() {
+                    let mut cand = format!("{default_name}_inst");
+                    let mut suffix = 2usize;
+                    while self.scene.get_part(&cand).is_ok() {
+                        cand = format!("{default_name}_inst_{suffix}");
+                        suffix += 1;
+                    }
+                    cand
+                } else {
+                    default_name.to_string()
+                };
                 let transforms: Vec<forma_core::instancing::Trs> = (0..n)
                     .map(|i| {
                         forma_core::instancing::Trs::from_translation_rot_deg_scale(
@@ -2216,35 +2836,51 @@ impl<'a> Parser<'a> {
                 Ok(forma_core::ops::subsurf_catmull_clark_creased(&mesh, lv, crease_deg, op_id))
             }
             "move" | "translate" => {
-                let v = if pos.len() == 1 {
-                    pos[0].as_vec3(&ctx)?
-                } else {
-                    Vec3::new(
-                        pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
-                        pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
-                        pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
-                    )
-                };
+                let v = extract_vec3_transform(
+                    &pos,
+                    &kw,
+                    [&["x", "dx"], &["y", "dy"], &["z", "dz"]],
+                    Vec3::ZERO,
+                    false,
+                    &ctx,
+                )?;
                 mesh.translate(v);
                 Ok(mesh)
             }
             "rot" | "rotate" => {
-                let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                mesh.rotate_deg(rx, ry, rz);
+                let v = extract_vec3_transform(
+                    &pos,
+                    &kw,
+                    [&["x", "rx"], &["y", "ry"], &["z", "rz"]],
+                    Vec3::ZERO,
+                    false,
+                    &ctx,
+                )?;
+                mesh.rotate_deg(v.x, v.y, v.z);
                 Ok(mesh)
             }
             "scale" => {
-                let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
-                let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
-                let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
-                if !sx.is_finite() || !sy.is_finite() || !sz.is_finite()
-                    || sx.abs() <= 1e-9 || sy.abs() <= 1e-9 || sz.abs() <= 1e-9
+                let s = extract_vec3_transform(
+                    &pos,
+                    &kw,
+                    [&["x", "sx"], &["y", "sy"], &["z", "sz"]],
+                    Vec3::splat(1.0),
+                    true,
+                    &ctx,
+                )?;
+                if !s.x.is_finite()
+                    || !s.y.is_finite()
+                    || !s.z.is_finite()
+                    || s.x.abs() <= 1e-9
+                    || s.y.abs() <= 1e-9
+                    || s.z.abs() <= 1e-9
                 {
-                    return Err(format!("{ctx}: scale requires non-zero finite axes (sx={sx}, sy={sy}, sz={sz})"));
+                    return Err(format!(
+                        "{ctx}: scale requires non-zero finite axes (sx={}, sy={}, sz={})",
+                        s.x, s.y, s.z
+                    ));
                 }
-                mesh.scale(Vec3::new(sx, sy, sz));
+                mesh.scale(s);
                 Ok(mesh)
             }
             "align_z0" => {
@@ -2371,13 +3007,15 @@ impl<'a> Parser<'a> {
                 let ax = pos.first().or_else(|| kw.get("axis")).ok_or(format!("{ctx}: missing axis"))?.as_str(&ctx)?
                     .chars().next().ok_or_else(|| format!("{ctx}: invalid axis '' (use x, y, z)"))?;
                 let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
-                forma_core::ops::mirror_mesh(&mesh, ax, u, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let at = kw.get("at").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                forma_core::ops::mirror_mesh_at(&mesh, ax, at, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_linear" | "array" => {
                 let cnt = whole_count(kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?, &ctx)?;
                 let step = kw.get("step").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
                 let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
-                forma_core::ops::array_linear_bounded(&mesh, cnt, step, u, self.scene.max_faces_per_part, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let center = kw.get("center").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                forma_core::ops::array_linear_ex_bounded(&mesh, cnt, step, u, center, self.scene.max_faces_per_part, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_radial" | "radial" => {
                 let cnt = whole_count(kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?, &ctx)?;

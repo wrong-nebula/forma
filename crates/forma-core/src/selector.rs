@@ -92,15 +92,24 @@ impl FaceSelector {
         }
     }
 
+    fn tol_for_size(span: Vec3) -> Vec3 {
+        let diag = span.len().max(1e-9);
+        Vec3::new(
+            (1e-3 * span.x).max(1e-6 * diag),
+            (1e-3 * span.y).max(1e-6 * diag),
+            (1e-3 * span.z).max(1e-6 * diag),
+        )
+    }
+
     pub fn select(&self, mesh: &PolyMesh) -> Vec<usize> {
         let bb = mesh.aabb();
-        let eps = 1e-4;
+        let tol = Self::tol_for_size(bb.size());
         (0..mesh.faces.len())
-            .filter(|&fi| self.matches(mesh, fi, bb.min, bb.max, eps))
+            .filter(|&fi| self.matches(mesh, fi, bb.min, bb.max, tol))
             .collect()
     }
 
-    fn matches(&self, mesh: &PolyMesh, fi: usize, bmin: Vec3, bmax: Vec3, eps: f64) -> bool {
+    fn matches(&self, mesh: &PolyMesh, fi: usize, bmin: Vec3, bmax: Vec3, tol: Vec3) -> bool {
         match self {
             Self::All => true,
             Self::Top => mesh.face_normal(fi).z > 0.7,
@@ -117,15 +126,15 @@ impl FaceSelector {
             }
             Self::Tag(t) => mesh.faces[fi].has_tag(t),
             Self::Op(id) => mesh.faces[fi].op_id == *id,
-            Self::MaxZ => (mesh.face_centroid(fi).z - bmax.z).abs() < eps + 1e-3,
-            Self::MinZ => (mesh.face_centroid(fi).z - bmin.z).abs() < eps + 1e-3,
-            Self::MaxX => (mesh.face_centroid(fi).x - bmax.x).abs() < eps + 1e-3,
-            Self::MinX => (mesh.face_centroid(fi).x - bmin.x).abs() < eps + 1e-3,
-            Self::MaxY => (mesh.face_centroid(fi).y - bmax.y).abs() < eps + 1e-3,
-            Self::MinY => (mesh.face_centroid(fi).y - bmin.y).abs() < eps + 1e-3,
+            Self::MaxZ => (mesh.face_centroid(fi).z - bmax.z).abs() < tol.z,
+            Self::MinZ => (mesh.face_centroid(fi).z - bmin.z).abs() < tol.z,
+            Self::MaxX => (mesh.face_centroid(fi).x - bmax.x).abs() < tol.x,
+            Self::MinX => (mesh.face_centroid(fi).x - bmin.x).abs() < tol.x,
+            Self::MaxY => (mesh.face_centroid(fi).y - bmax.y).abs() < tol.y,
+            Self::MinY => (mesh.face_centroid(fi).y - bmin.y).abs() < tol.y,
             Self::CoordGt { axis, val } => {
                 let c = mesh.face_centroid(fi);
-                match axis {
+                match axis.to_ascii_lowercase() {
                     'x' => c.x > *val,
                     'y' => c.y > *val,
                     _ => c.z > *val,
@@ -133,15 +142,15 @@ impl FaceSelector {
             }
             Self::CoordLt { axis, val } => {
                 let c = mesh.face_centroid(fi);
-                match axis {
+                match axis.to_ascii_lowercase() {
                     'x' => c.x < *val,
                     'y' => c.y < *val,
                     _ => c.z < *val,
                 }
             }
-            Self::And(a, b) => a.matches(mesh, fi, bmin, bmax, eps) && b.matches(mesh, fi, bmin, bmax, eps),
-            Self::Or(a, b) => a.matches(mesh, fi, bmin, bmax, eps) || b.matches(mesh, fi, bmin, bmax, eps),
-            Self::Not(a) => !a.matches(mesh, fi, bmin, bmax, eps),
+            Self::And(a, b) => a.matches(mesh, fi, bmin, bmax, tol) && b.matches(mesh, fi, bmin, bmax, tol),
+            Self::Or(a, b) => a.matches(mesh, fi, bmin, bmax, tol) || b.matches(mesh, fi, bmin, bmax, tol),
+            Self::Not(a) => !a.matches(mesh, fi, bmin, bmax, tol),
         }
     }
 }
@@ -173,14 +182,17 @@ impl EdgeSelector {
     pub fn select(&self, mesh: &PolyMesh) -> Vec<(usize, usize)> {
         let adj = mesh.build_adjacency();
         let bb = mesh.aabb();
-        let eps = 1e-3;
+        let span = bb.size();
+        let diag = span.len().max(1e-9);
+        let eps = (1e-3 * span.z).max(1e-6 * diag);
+        let face_tol = FaceSelector::tol_for_size(span);
         let mut out: Vec<(usize, usize)> = adj
             .edge_faces
             .keys()
             .copied()
             .filter(|&(u, v)| {
                 let faces = &adj.edge_faces[&(u, v)];
-                self.matches(mesh, u, v, faces, bb.min, bb.max, eps)
+                self.matches(mesh, u, v, faces, bb.min, bb.max, eps, face_tol)
             })
             .collect();
         out.sort_unstable();
@@ -200,6 +212,7 @@ impl EdgeSelector {
         bmin: Vec3,
         bmax: Vec3,
         eps: f64,
+        face_tol: Vec3,
     ) -> bool {
         let pu = mesh.verts[u];
         let pv = mesh.verts[v];
@@ -247,21 +260,21 @@ impl EdgeSelector {
             }
             Self::Boundary => faces.len() == 1,
             Self::OnFaces(fs) => {
-                faces.iter().any(|&fi| fs.matches(mesh, fi, bmin, bmax, 1e-4))
+                faces.iter().any(|&fi| fs.matches(mesh, fi, bmin, bmax, face_tol))
             }
             Self::Between(a, b) => {
-                faces.iter().any(|&fi| a.matches(mesh, fi, bmin, bmax, 1e-4))
-                    && faces.iter().any(|&fi| b.matches(mesh, fi, bmin, bmax, 1e-4))
+                faces.iter().any(|&fi| a.matches(mesh, fi, bmin, bmax, face_tol))
+                    && faces.iter().any(|&fi| b.matches(mesh, fi, bmin, bmax, face_tol))
             }
             Self::And(a, b) => {
-                a.matches(mesh, u, v, faces, bmin, bmax, eps)
-                    && b.matches(mesh, u, v, faces, bmin, bmax, eps)
+                a.matches(mesh, u, v, faces, bmin, bmax, eps, face_tol)
+                    && b.matches(mesh, u, v, faces, bmin, bmax, eps, face_tol)
             }
             Self::Or(a, b) => {
-                a.matches(mesh, u, v, faces, bmin, bmax, eps)
-                    || b.matches(mesh, u, v, faces, bmin, bmax, eps)
+                a.matches(mesh, u, v, faces, bmin, bmax, eps, face_tol)
+                    || b.matches(mesh, u, v, faces, bmin, bmax, eps, face_tol)
             }
-            Self::Not(a) => !a.matches(mesh, u, v, faces, bmin, bmax, eps),
+            Self::Not(a) => !a.matches(mesh, u, v, faces, bmin, bmax, eps, face_tol),
         }
     }
 }
