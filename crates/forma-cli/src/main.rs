@@ -14,7 +14,7 @@ use forma_lang::{
     SPEC_PIPE_GBNF,
 };
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -387,6 +387,12 @@ fn main() {
         eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
+    if let Some(ref png) = render_path {
+        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    }
+    if let Some(ref svg) = draw_path {
+        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
+    }
 
     let src = match in_file.as_deref() {
         None | Some("-") => {
@@ -519,5 +525,14 @@ fn main() {
             }
             process::exit(1);
         }
+    }
+}
+
+/// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
+/// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+fn require_extension(flag: &str, path: &Path, ext: &str) {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
+        process::exit(2);
     }
 }
