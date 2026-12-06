@@ -518,9 +518,14 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         .to_string(),
     );
     assert_eq!(fail_chk["result"]["isError"], false);
-    let fail_rep: Value =
-        serde_json::from_str(fail_chk["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let fail_text = fail_chk["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!fail_text.contains('\n'), "MCP output should be compact single-line JSON");
+    let fail_rep: Value = serde_json::from_str(fail_text).unwrap();
     assert_eq!(fail_rep["printable"], false);
+    assert_eq!(fail_chk["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(fail_chk["result"]["content"][1]["type"], "image");
+    assert_eq!(fail_chk["result"]["content"][1]["mimeType"], "image/png");
+    assert!(fail_chk["result"]["content"][1]["data"].as_str().unwrap().starts_with("iVBORw"));
     assert_png_valid(&std::fs::read(&hm_mcp).unwrap());
 
     // 8. print_prep (auto-orient + out .3mf + heatmap_out)
@@ -550,6 +555,18 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         serde_json::from_str(prep["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(prep_json["rotated_from_input"], true);
     assert_eq!(prep_json["report"]["printable"], true);
+    let best_idx = prep_json["best"]["index"].as_u64().unwrap();
+    assert!(
+        prep_json["top_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["index"].as_u64().unwrap() != best_idx),
+        "top_candidates must not duplicate best"
+    );
+    assert_eq!(prep["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(prep["result"]["content"][1]["type"], "image");
+    assert_eq!(prep["result"]["content"][1]["mimeType"], "image/png");
     assert_eq!(zip_entry_names(&std::fs::read(&prep_out).unwrap()).len(), 8);
     assert_png_valid(&std::fs::read(&prep_hm).unwrap());
 

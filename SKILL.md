@@ -25,24 +25,21 @@ Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-i
   }
 }
 ```
-Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
-- `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
-- `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
+Exposed tools (4 tools, 769 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
+- `eval` — Run transactional `Forma-Pipe` code (`strict: true` default auto-rolls back errors/non-manifold results) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`; collapses unchanged healthy parts on >1-part edits and reports `sync:` staleness when renders/exports are outdated). Pass `out: "a.png"` or `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
+- `inspect` — Read scene invariants, drill into one part (`part: "name"` with tags and CAD features), run craftsmanship lint + contact graph (`lint: true`), or load topic specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
-- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
+- `export` — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via Blender bridge); supports `paths: [...]` batching, `scene: true`, and `view: "quad|front|back|right|left|top|iso"`.
 
 ### Option B — CLI (single-shot Unix pipes)
-Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
+Use either native `forma` or npm `npx -y forma-3d`:
 ```bash
-forma spec                                       # Print ~485-token core language reference
+forma spec                                       # Print 435-token core language reference
 forma spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
 forma spec --gbnf                                # Print GBNF grammar for constrained decoding
 forma lint --json script.forma                   # Deterministic Layer A lint + contact graph
 
-# Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
-# (Omitting --scene exports ONLY the last-modified part.)
-# --out: .glb, .blend, .obj, .3mf, .stl, or .step
-# --render: --view quad|front|back|right|left|top|iso
+# Multi-part export/render: pass --scene to include ALL named parts (otherwise only last part exports)
 forma eval --strict --critique --scene \
   --out scene.glb \
   --render preview.png \
@@ -55,27 +52,18 @@ EOF
 
 ## 2. Token-Efficient Modeling Workflow
 
-Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric script rather than stepping one primitive per turn:
+Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric script:
 
-1. **Batch the whole part or assembly into 1–2 `eval` calls.** Define shared parameters as scalars (which persist across MCP `eval` calls), reuse geometry with `def name(p1, p2=default) = expr` macros and `[expr for i in range(n)]` comprehensions, and prefix temporary cutters/helpers with `_` (`_tmp = ...`) so they stay local and never pollute `scene.parts` or `scene: true` exports.
-2. **Set coordinates (Z-up) and unit upfront.** Numbers default to meters; for mm/in parts, start with `units("mm")` (or `forma eval --unit mm`) so `.3mf`/`.step` open at the right size (`.glb` scales to metres; `.stl`/`.obj` keep model units). Primitives center at `(0, 0, 0)` unless placed with `at=(x,y,z)` or `z0=Z` (`z0=` overrides Z if both are given).
-3. **Skip routine checkpoints.** `eval` with `strict: true` (default) already auto-rolls back on any error or watertightness failure (`WT!=ok`, `NM>0`). Only call `tx(action="checkpoint", tag="...")` before genuinely risky or exploratory edits you may want to discard even if they succeed.
-4. **Verify from the returned diff, then preview once.** Check `WT=ok NM=0`, `bbox`/`size`, `vol`, `genus`, and geometric queries (`clearance(a, b)`, `section(part, z)`) directly in the `eval` output. Preview the full assembly with `export({ path: "preview.png", scene: true })` (MCP) or `forma eval --scene --render preview.png ...` (CLI) — **never boolean-merge (`add`) separate scene parts just to export or preview them together**; `--scene` / `scene: true` exports all named parts with their materials intact.
-5. **Clean up & export.** Remove unwanted parts with `del("name")`, then export with `--scene` (CLI) or `scene: true` (MCP) for multi-part assemblies (`.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`). Without `--scene` / `scene: true`, only the last-modified part exports.
+1. **Batch the whole part or assembly into 1–2 `eval` calls.** Share parameters as persistent scalars, reuse geometry with `def name(p1, p2=default) = expr` and `[expr for i in range(n)]`, keep helpers local with `_tmp = ...`, and delete unwanted parts with `del("name")`.
+2. **Set coordinates (Z-up) and unit upfront.** Numbers default to meters; start mm/in parts with `units("mm")` (or `forma eval --unit mm`) so `.3mf`/`.step` declare the unit (`.glb` scales to metres; `.stl`/`.obj` keep model units). Primitives center at `(0, 0, 0)` unless `at=(x,y,z)` or `z0=Z` is set (`z0=` overrides Z).
+3. **Skip routine checkpoints.** Only call `tx(action="checkpoint", tag="...")` before speculative edits you may want to discard even if valid.
+4. **Verify from the diff, then preview once.** Check `WT=ok NM=0`, `bbox`/`size`, `vol`, `genus`, `clearance(a, b)`, and `section(part, z)` directly in `eval` output. Always pass `--scene` / `scene: true` to export/render multi-part assemblies with materials intact — **never boolean-merge (`add`) separate scene parts just to export or preview them together**.
 
 ---
 
 ## 3. Forma-Pipe Language Reference
 
-- **Syntax:** `name = expr | op | op` (multi-line `|` supported).
-- **Parametric helpers:**
-  - Persistent scalars across MCP `eval` calls (`m = 2.0`, `h = 8.0`; rolled back by `tx`).
-  - Macros: `def name(p1, p2=default) = expr`
-  - List comprehensions: `[expr for i in range(n)]` (`range(stop)`, `range(start, stop)`, `range(start, stop, step)`).
-  - Local mesh helpers: `_tmp = ...` stays local to the script and is excluded from `scene.parts` and `scene: true` exports.
-  - Delete named part: `del("name")`.
-- **Math:** `+ - * / sqrt sin cos tan asin acos atan atan2 abs pi`.
-- **Common primitive kwargs:** `at=(x,y,z)` or `at=[(x,y,z), ...]` (batch), `z0=Z`, `rot=(rx,ry,rz)`.
+- **Syntax & Math:** `name = expr | op | op` (multi-line `|`); `+ - * / sqrt sin cos tan asin acos atan atan2 abs pi`; `range(stop)` / `range(start, stop[, step])`; common kwargs `at=(x,y,z)|[...]`, `z0=Z`, `rot=(rx,ry,rz)`.
 
 ### Primitives
 | Primitive | Notes |
@@ -93,7 +81,7 @@ Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric 
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
-| `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
+| `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text |
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `forma-server`) |
 
 ### Operations & Selectors
@@ -107,19 +95,15 @@ Minimize round-trips and output tokens by treating `Forma-Pipe` as a parametric 
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
-- **Materials, State & Spatial Queries:**
-  - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)`
-    - Colors are display **sRGB** (`0..1`) and automatically converted to linear RGB in glTF `.glb` export (matching Forma's PNG preview).
-    - Use `alpha=0.25` (or `opacity=0.25` / 4-tuple `color=(1,1,1,0.25)`) for translucent steam/smoke/tinted glass (`alphaMode: "BLEND"` in `.glb`), `transmission=0.85, ior=1.33` for refractive water/glass (`KHR_materials_transmission`), and `emissive=(1.0, 0.78, 0.45), emissive_strength=2.0` for glowing lamps/shoji/screens.
-  - `del("name")` — remove a named part from the scene.
-  - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
-  - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
+- **Materials & Queries:**
+  - `mat("name", color=(r,g,b[,a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r,g,b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)` | `color(r,g,b[,a], alpha=)` (display sRGB converted to linear RGB in `.glb`; use `alpha=`/`opacity=` for `BLEND`, `transmission=`+`ior=` for glass/water, `emissive=` for glowing parts).
+  - `section(part, z)` (2D cross-section loop count & area) | `clearance(a, b)` (exact minimum 3D distance).
 - **Advanced Topics (load via `forma spec --topic <name>` or MCP `inspect({ topic })`):**
   - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice", ...)`
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
   - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
-  - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
-  - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+  - `remesh`: `remesh(voxel_size=0.0)`, `bisect(normal=(0,0,1), offset=0.0)`
+  - `scene`: `group(path)`, `inst(proto, at=, rot=)`, and `--scene` / `scene: true` exports
 
 ---
 

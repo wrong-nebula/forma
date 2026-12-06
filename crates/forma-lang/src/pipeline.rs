@@ -500,15 +500,17 @@ const PIPE_OP_NAMES: &[&str] = &[
     "solidify", "deform", "unwrap", "uv", "remesh", "bisect", "group",
 ];
 
-/// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
+/// " — did you mean 'x'?" for the closest known name; suppresses the full accepted list when edit distance <= 2.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     let lower = name.to_lowercase();
     let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
-    let suggestion = match best {
-        Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
-        _ => String::new(),
-    };
-    format!("{suggestion}; accepted: {}", known.join(", "))
+    match best {
+        Some((d, k)) if d <= 2 => format!(" (did you mean '{k}'?)"),
+        Some((d, k)) if d <= name.len() / 3 => {
+            format!(" (did you mean '{k}'?); accepted: {}", known.join(", "))
+        }
+        _ => format!("; accepted: {}", known.join(", ")),
+    }
 }
 
 /// Append a compact 1-line usage signature when a progressive-topic op fails so agents can self-correct without an extra `inspect(topic=...)` turn.
