@@ -1382,7 +1382,15 @@ impl Scene {
         for (name, entry) in &self.parts {
             let inv = &entry.inv;
             let mut part_has_issue = false;
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
+            if entry.mesh.faces.is_empty() {
+                // Same explanation strict mode gives when it rolls an empty result back (#242).
+                all_manifold = false;
+                part_has_issue = true;
+                warnings.push(format!(
+                    "part '{name}' is empty: no geometry is left (for cut/intersect the tool contains the part, \
+                     the operands do not overlap, or what remains is thinner than the boolean tolerance)"
+                ));
+            } else if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
                 part_has_issue = true;
                 warnings.push(format!(
