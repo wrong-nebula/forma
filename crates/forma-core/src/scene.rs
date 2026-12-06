@@ -822,6 +822,11 @@ impl Scene {
 
     pub fn set_part(&mut self, name: impl Into<String>, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
         let name = name.into();
+        if self.instances.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "part name '{name}' collides with an existing instance set; remove it first with del(\"{name}\")"
+            )));
+        }
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has {} faces, exceeding safety budget ({})",
@@ -1005,6 +1010,11 @@ impl Scene {
         group: Option<String>,
     ) -> Result<usize, SceneError> {
         let name = name.into();
+        if self.parts.contains_key(&name) {
+            return Err(SceneError::OpFailed(format!(
+                "instance set name '{name}' collides with an existing part; pass a distinct name=... or prefix the prototype with '_'"
+            )));
+        }
         if transforms.is_empty() {
             return Err(SceneError::OpFailed(format!("inst '{name}' requires at least 1 transform")));
         }
@@ -1115,7 +1125,12 @@ impl Scene {
         match axis.to_ascii_lowercase() {
             'x' => m.rotate_deg(0.0, 90.0, 0.0),
             'y' => m.rotate_deg(90.0, 0.0, 0.0),
-            _ => {}
+            'z' => {}
+            other => {
+                return Err(SceneError::OpFailed(format!(
+                    "invalid axis '{other}' (expected x, y, or z)"
+                )));
+            }
         }
         m.translate(at);
         self.set_part(name, m)
@@ -1136,7 +1151,12 @@ impl Scene {
         match axis.to_ascii_lowercase() {
             'x' => m.rotate_deg(0.0, 90.0, 0.0),
             'y' => m.rotate_deg(90.0, 0.0, 0.0),
-            _ => {}
+            'z' => {}
+            other => {
+                return Err(SceneError::OpFailed(format!(
+                    "invalid axis '{other}' (expected x, y, or z)"
+                )));
+            }
         }
         m.translate(at);
         self.set_part(name, m)

@@ -699,13 +699,18 @@ impl PolyMesh {
     }
 
     pub fn signed_volume(&self) -> f64 {
+        if self.faces.is_empty() {
+            return 0.0;
+        }
+        // Shift vertices relative to the AABB center to avoid catastrophic floating-point cancellation far from the origin.
+        let c = self.aabb().center();
         let mut vol6 = 0.0;
         for fi in 0..self.faces.len() {
-            for [a, b, c] in self.triangulate_face(fi) {
-                let va = self.verts[a];
-                let vb = self.verts[b];
-                let vc = self.verts[c];
-                vol6 += va.dot(vb.cross(vc));
+            for [a, b, d] in self.triangulate_face(fi) {
+                let va = self.verts[a] - c;
+                let vb = self.verts[b] - c;
+                let vd = self.verts[d] - c;
+                vol6 += va.dot(vb.cross(vd));
             }
         }
         vol6 / 6.0

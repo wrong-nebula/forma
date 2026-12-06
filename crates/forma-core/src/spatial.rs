@@ -848,10 +848,32 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
         };
     }
 
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(a, b) in &segs {
+        min_x = min_x.min(a.0).min(b.0);
+        min_y = min_y.min(a.1).min(b.1);
+        max_x = max_x.max(a.0).max(b.0);
+        max_y = max_y.max(a.1).max(b.1);
+    }
+    // Shift segment coordinates to local bbox center before shoelace accumulation.
+    let (cx, cy) = if min_x.is_finite() {
+        ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+    } else {
+        (0.0, 0.0)
+    };
     let mut area2 = 0.0f64;
     let mut perimeter = 0.0f64;
     for &(a, b) in &segs {
-        area2 += a.0 * b.1 - b.0 * a.1;
+        let ax = a.0 - cx;
+        let ay = a.1 - cy;
+        let bx = b.0 - cx;
+        let by = b.1 - cy;
+        area2 += ax * by - bx * ay;
         perimeter += (b.0 - a.0).hypot(b.1 - a.1);
     }
 

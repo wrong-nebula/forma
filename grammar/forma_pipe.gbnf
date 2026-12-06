@@ -6,11 +6,15 @@ stmt       ::= def-stmt | ident ws "=" ws expr | expr
 def-stmt   ::= "def" [ \t]+ ident ws "(" ws-nl param-list? ws-nl ")" ws "=" ws expr
 param-list ::= param (ws-nl "," ws-nl param)* (ws-nl ",")?
 param      ::= ident (ws "=" ws expr)?
-expr       ::= add-expr (ws-nl "|" ws pipe-call)*
+expr       ::= or-expr (ws-nl "|" ws pipe-call)*
 pipe-call  ::= pipe-op "(" ws-nl arg-list? ws-nl ")"
 
+or-expr    ::= and-expr ([ \t]+ "or" [ \t]+ and-expr)*
+and-expr   ::= not-expr ([ \t]+ "and" [ \t]+ not-expr)*
+not-expr   ::= "not" (ws "(" ws-nl expr ws-nl ")" | [ \t]+ not-expr) | cmp-expr
+cmp-expr   ::= add-expr (ws ("==" | "!=" | "<=" | ">=" | "<" | ">") ws add-expr)*
 add-expr   ::= mul-expr (ws ("+" | "-") ws mul-expr)*
-mul-expr   ::= unary-expr (ws ("*" | "/") ws unary-expr)*
+mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*
 unary-expr ::= ("+" | "-") ws unary-expr | atom
 
 atom       ::= call
@@ -26,7 +30,9 @@ arg        ::= (ident ws "=" ws)? expr
 
 tuple-or-paren ::= "(" ws-nl (expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl ")"
 list-lit       ::= "[" ws-nl (list-comp | expr (ws-nl "," ws-nl expr)* (ws-nl ",")?)? ws-nl "]"
-list-comp      ::= expr [ \t\r\n]+ "for" [ \t\r\n]+ ident [ \t\r\n]+ "in" [ \t\r\n]+ "range" "(" ws-nl range-args ws-nl ")"
+list-comp      ::= expr comp-for (comp-for | comp-if)*
+comp-for       ::= [ \t\r\n]+ "for" [ \t\r\n]+ ident [ \t\r\n]+ "in" [ \t\r\n]+ "range" "(" ws-nl range-args ws-nl ")"
+comp-if        ::= [ \t\r\n]+ "if" [ \t\r\n]+ expr
 range-args     ::= expr (ws-nl "," ws-nl expr (ws-nl "," ws-nl expr)?)?
 
 pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"

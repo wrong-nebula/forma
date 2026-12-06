@@ -740,7 +740,7 @@ fn render_views_to_png(
                     );
                 } else {
                     let n = t.face_n * flip;
-                    let ndotk = n.dot(key_dir).abs();
+                    let ndotk = n.dot(key_dir).max(0.0);
                     let ndotf = n.dot(fill_dir).max(0.0);
                     let hemi = 0.5 + 0.5 * n.z;
                     let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;

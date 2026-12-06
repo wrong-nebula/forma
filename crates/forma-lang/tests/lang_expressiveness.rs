@@ -607,3 +607,92 @@ fn gpu_batch_round_trip_preserves_each_world_space_box() {
         assert!((actual.min - expected.min).len() < 1e-5 && (actual.max - expected.max).len() < 1e-5);
     }
 }
+
+#[test]
+fn track3_lang_comprehensions_math_profiles_transforms_and_scoping() {
+    use forma_core::math::Vec3;
+    let mut scene = Scene::new();
+    scene.strict_manifold = true;
+    let code = r#"
+        a_min = min([7, 2, 9])
+        a_max = max(1, 5, 3)
+        a_rnd = round(1.23456, 2)
+        a_flr = floor(2.9)
+        a_cil = ceil(2.1)
+        a_pow = pow(2, 4)
+
+        pts = [(2 * x - 2, 2 * y - 2, 0) for x in range(3) for y in range(3) if not (x == 1 and y == 1) and (x + y) % 1 == 0 and x <= 2 and y >= 0]
+        grid = cyl(0.25, 1.0, at=pts)
+
+        profile = rect(6, 4, r=0.4)
+        plate = extrude2d(profile, 0, 0.5, holes=[circle(0.35, center=(-1.5, 0)), slot(1.4, 0.5, center=(1.3, 0), rot=90), poly(0.3, 6, center=(0, 0))])
+
+        moved = box(1, 1, 1) | move((1, 2, 3)) | move(x=-1, z=1)
+        rotated = box(2, 1, 1) | rot(z=90)
+        scaled = box(1, 1, 1) | scale(x=3, y=2)
+        mirrored = box(1, 1, 1) | move(x=1.5) | mirror("x", at=0.0)
+        centered = box(0.8, 0.8, 0.8) | array(3, (2, 0, 0), center=true)
+
+        no_leak = box(1, 1, 1) | add(box(0.5, 0.5, 0.5) | group("leaked"))
+        grouped = box(1, 1, 1) | group("kept/sub") | move(z=2)
+    "#;
+    let obs = eval_script(&mut scene, Dialect::Pipe, code).expect("track 3 script");
+    assert!(obs.ok, "{}", obs.text);
+
+    assert_eq!(scene.get_scalar("a_min"), Some(2.0));
+    assert_eq!(scene.get_scalar("a_max"), Some(5.0));
+    assert!((scene.get_scalar("a_rnd").unwrap() - 1.23).abs() < 1e-9);
+    assert_eq!(scene.get_scalar("a_flr"), Some(2.0));
+    assert_eq!(scene.get_scalar("a_cil"), Some(3.0));
+    assert_eq!(scene.get_scalar("a_pow"), Some(16.0));
+
+    let grid_inv = MeshInvariants::compute(scene.get_part("grid").unwrap());
+    assert_eq!(grid_inv.components, 8);
+
+    let plate_inv = MeshInvariants::compute(scene.get_part("plate").unwrap());
+    assert!(plate_inv.watertight && plate_inv.non_manifold_edges == 0);
+
+    let mv_bb = scene.get_part("moved").unwrap().aabb();
+    assert!((mv_bb.center() - Vec3::new(0.0, 2.0, 4.0)).len() < 1e-9);
+
+    let rot_sz = scene.get_part("rotated").unwrap().aabb().size();
+    assert!((rot_sz.x - 1.0).abs() < 1e-6 && (rot_sz.y - 2.0).abs() < 1e-6);
+
+    let sc_sz = scene.get_part("scaled").unwrap().aabb().size();
+    assert!((sc_sz - Vec3::new(3.0, 2.0, 1.0)).len() < 1e-9);
+
+    let mir_bb = scene.get_part("mirrored").unwrap().aabb();
+    assert!((mir_bb.min.x - -2.0).abs() < 1e-6 && (mir_bb.max.x - 2.0).abs() < 1e-6);
+
+    let cen_bb = scene.get_part("centered").unwrap().aabb();
+    assert!((cen_bb.center().x).abs() < 1e-9 && (cen_bb.size().x - 4.8).abs() < 1e-6);
+
+    assert_eq!(scene.part_group("no_leak"), None);
+    assert_eq!(scene.part_group("grouped"), Some("kept/sub"));
+
+    // Invalid axis errors on cyl/cone/pipe
+    for bad in [
+        "a = cyl(1, 2, axis=\"w\")",
+        "a = cone(1, 0.5, 2, axis=\"bad\")",
+        "a = pipe(2, 1, 3, axis=\"q\")",
+    ] {
+        assert!(eval_script(&mut scene, Dialect::Pipe, bad).is_err(), "expected axis error for {bad}");
+    }
+
+    // Standalone expr group attaches to "result"
+    let mut s2 = Scene::new();
+    eval_script(&mut s2, Dialect::Pipe, "box(1, 1, 1) | group(\"solo/grp\")").unwrap();
+    assert_eq!(s2.part_group("result"), Some("solo/grp"));
+
+    // Auto-disambiguation on implicit inst(p) + runtime short-circuiting & comparison typing
+    let mut s3 = Scene::new();
+    let obs3 = eval_script(
+        &mut s3,
+        Dialect::Pipe,
+        "p = box(1, 1, 1)\ninst(p, at=[(3, 0, 0), (6, 0, 0)])\nz = 0\nsc = true or (1 / z)\nok = [i for i in range(4) if i == 0 or 10 / i > 3]",
+    )
+    .unwrap();
+    assert!(obs3.text.contains("insts=2"), "{}", obs3.text);
+    assert!(s3.get_part("p").is_ok());
+    assert!(eval_script(&mut s3, Dialect::Pipe, "bad = [i for i in range(2) if 1 == true]").is_err());
+}

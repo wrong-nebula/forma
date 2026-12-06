@@ -1035,7 +1035,10 @@ fn extract_tris(
         let mid = if mat_remap.is_empty() {
             f.mat_id
         } else {
-            mat_remap.get(f.mat_id as usize).copied().unwrap_or(0)
+            mat_remap
+                .get(f.mat_id as usize)
+                .copied()
+                .unwrap_or(mat_remap[0])
         };
         let surf = f.surface.map(|sr| SurfaceRef::new(sr.id + surf_offset, sr.same_sense));
         for [a, b, c] in mesh.triangulate_face(fi) {
@@ -1142,6 +1145,17 @@ impl<'a> PreparedCsgA<'a> {
                     b_mat_remap.push(idx);
                 }
             }
+        } else if !merged_mats.is_empty() && !b.faces.is_empty() {
+            // Prevent slot-0 custom material on A from bleeding onto uncolored B faces.
+            let def = crate::mesh::Material::default();
+            let def_id = if let Some(pos) = merged_mats.iter().position(|m| m == &def) {
+                pos as u16
+            } else {
+                let idx = merged_mats.len() as u16;
+                merged_mats.push(def);
+                idx
+            };
+            b_mat_remap.push(def_id);
         }
 
         let mut tag_table: Vec<SmallVec<[String; 2]>> = Vec::with_capacity(16);
