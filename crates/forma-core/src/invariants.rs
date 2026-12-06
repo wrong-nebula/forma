@@ -442,6 +442,13 @@ pub struct LintOptions {
     pub degen_ratio_max: f64,
     /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `5e-4`).
     pub grazing_ratio: f64,
+    /// Absolute `NEAR_GAP` window in model units, overriding `grazing_ratio * pair_diag` when set
+    /// (default `None`). Useful on `mm`/`in` parts where the physical clearance of interest is a
+    /// fixed fraction of a millimetre.
+    pub contact_tolerance: Option<f64>,
+    /// Emit `DISJOINT` pairs in the contact graph (default `false`: only mating/interfering pairs
+    /// are listed).
+    pub report_disjoint: bool,
     /// Opt-in advisory lint for raw un-beveled single 6-face boxes (default `false` in `--critique`, `true` when requested).
     pub include_raw_box: bool,
 }
@@ -453,6 +460,8 @@ impl Default for LintOptions {
             aspect_max: 20.0,
             degen_ratio_max: 0.005,
             grazing_ratio: 5e-4,
+            contact_tolerance: None,
+            report_disjoint: false,
             include_raw_box: false,
         }
     }

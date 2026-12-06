@@ -716,8 +716,14 @@ fn has_deep_penetration(
 }
 
 /// Classify pairwise contact between `a` and `b` using scale-invariant grazing ratio
-/// (`0 < min_dist < grazing_ratio * pair_diag`) and deep-penetration vs flush-contact disambiguation.
-pub fn classify_contact(a: &PolyMesh, b: &PolyMesh, grazing_ratio: f64) -> (ContactKind, f64) {
+/// (`0 < min_dist < grazing_ratio * pair_diag`, or an absolute `abs_tolerance` in model units)
+/// and deep-penetration vs flush-contact disambiguation.
+pub fn classify_contact(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    grazing_ratio: f64,
+    abs_tolerance: Option<f64>,
+) -> (ContactKind, f64) {
     let bba = a.aabb();
     let bbb = b.aabb();
     if !bba.is_valid() || !bbb.is_valid() {
@@ -727,7 +733,7 @@ pub fn classify_contact(a: &PolyMesh, b: &PolyMesh, grazing_ratio: f64) -> (Cont
     union_bb.include(bbb.min);
     union_bb.include(bbb.max);
     let scale = union_bb.size().len().max(1e-9);
-    let grazing_max = grazing_ratio * scale;
+    let grazing_max = abs_tolerance.map_or(grazing_ratio * scale, |t| t.max(1e-12));
 
     // Fast AABB lower bound reject
     let bb_d2 = aabb_dist_sq(&bba, &bbb);

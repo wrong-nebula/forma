@@ -178,3 +178,42 @@ fn contacts_cover_transformed_instances_and_large_assemblies() {
     assert!(!report.clean);
     assert!(report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
 }
+
+#[test]
+fn contact_tolerance_and_disjoint_reporting() {
+    // Regression: on a `units("mm")` model a 0.05 mm gap is 2.5e-5 of the pair diagonal, so the
+    // default scale-relative window (5e-4) never fires and the pair was silently dropped.
+    let mm_gap = "units(\"mm\")\n\
+                  a = box(10,10,2, z0=0)\n\
+                  b = box(10,10,2, z0=2.05)";
+    let scene = eval_clean_scene(mm_gap);
+    assert!(scene.lint(LintOptions::default()).contacts.is_empty());
+
+    let abs = scene.lint(LintOptions {
+        contact_tolerance: Some(0.1),
+        ..Default::default()
+    });
+    assert_eq!(abs.contacts.len(), 1);
+    assert_eq!(abs.contacts[0].kind, ContactKind::NearGap);
+    assert!((abs.contacts[0].min_distance - 0.05).abs() < 1e-9);
+    assert!(abs.findings.iter().any(|f| f.code == "GRAZING_GAP"));
+
+    // An absolute window also bounds the far side: a 0.5 mm gap stays disjoint at 0.1.
+    let far = eval_clean_scene("units(\"mm\")\na = box(10,10,2, z0=0)\nb = box(10,10,2, z0=2.5)");
+    assert!(far
+        .lint(LintOptions {
+            contact_tolerance: Some(0.1),
+            ..Default::default()
+        })
+        .contacts
+        .is_empty());
+
+    // DISJOINT pairs are opt-in and reported with their true separation.
+    let disjoint = scene.lint(LintOptions {
+        report_disjoint: true,
+        ..Default::default()
+    });
+    assert_eq!(disjoint.contacts.len(), 1);
+    assert_eq!(disjoint.contacts[0].kind, ContactKind::Disjoint);
+    assert!((disjoint.contacts[0].min_distance - 0.05).abs() < 1e-9);
+}

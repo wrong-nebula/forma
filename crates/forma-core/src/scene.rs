@@ -1596,7 +1596,14 @@ impl Scene {
             scene_bounds.include(entry.bounds.min);
             scene_bounds.include(entry.bounds.max);
         }
-        let margin = opts.grazing_ratio * scene_bounds.size().len().max(1e-9);
+        // `DISJOINT` reporting has to look at every pair the budget allows, so it disables the
+        // near-window prune instead of silently listing only the pairs that happened to fall in it.
+        let margin = if opts.report_disjoint {
+            f64::INFINITY
+        } else {
+            opts.contact_tolerance
+                .map_or(opts.grazing_ratio * scene_bounds.size().len().max(1e-9), |t| t.max(1e-12))
+        };
         let mut contacts = Vec::new();
         // Preserve the previous maximum of 64 choose 2 comparisons on dense scenes.
         let mut remaining = 2016;
@@ -1623,8 +1630,9 @@ impl Scene {
                 } else {
                     (b.name, a.name)
                 };
-                let (kind, dist) = classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio);
-                if kind != ContactKind::Disjoint {
+                let (kind, dist) =
+                    classify_contact(a.mesh(), b.mesh(), opts.grazing_ratio, opts.contact_tolerance);
+                if kind != ContactKind::Disjoint || opts.report_disjoint {
                     contacts.push(PartContact {
                         a: na.into(),
                         b: nb.into(),
