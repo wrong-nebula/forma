@@ -569,6 +569,59 @@ fn write_line(out: &io::Stdout, payload: &Value) -> bool {
     writeln!(lock, "{payload}").is_ok() && lock.flush().is_ok()
 }
 
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // matches forma-server's request cap
+
+enum Frame {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-delimited JSON-RPC frame, fenced by `max_bytes`.
+/// An oversized frame is drained up to its newline so the next call starts on
+/// a fresh request; the caller can report the error and keep the session.
+fn read_frame<R: io::BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Frame> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |p| p + 1);
+        if !too_long {
+            if raw.len() + take > max_bytes {
+                too_long = true;
+                raw = Vec::new(); // drop the oversized prefix instead of buffering it
+            } else {
+                raw.extend_from_slice(&avail[..take]);
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return frame_from_bytes(raw, too_long);
+        }
+    }
+    frame_from_bytes(raw, too_long)
+}
+
+fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<Frame> {
+    if too_long {
+        return Ok(Frame::TooLong);
+    }
+    if raw.is_empty() {
+        return Ok(Frame::Eof);
+    }
+    let line = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 in frame"))?;
+    Ok(Frame::Line(line))
+}
+
 fn main() {
     let log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("FORMA_MCP_LOG").ok());
     let stdin = io::stdin();
@@ -577,12 +630,32 @@ fn main() {
     let mut rec_seq: u64 = 0;
 
     loop {
-        let mut line = String::new();
-        match stdin.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+        // Lock stdin per frame: no stdin/stdout lock is held across handle_tool_call.
+        let frame = {
+            let mut reader = stdin.lock();
+            match read_frame(&mut reader, MAX_FRAME_BYTES) {
+                Ok(frame) => frame,
+                Err(_) => break,
+            }
+        };
+        let line = match frame {
+            Frame::Eof => break,
+            Frame::TooLong => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request exceeds {MAX_FRAME_BYTES}-byte frame limit")
+                    }
+                });
+                if !write_line(&stdout, &err) {
+                    break;
+                }
+                continue;
+            }
+            Frame::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -682,6 +755,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufReader, Cursor};
 
     #[test]
     fn base64_matches_rfc4648_vectors() {
@@ -1315,5 +1389,59 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn reader(input: &[u8], cap: usize) -> BufReader<Cursor<Vec<u8>>> {
+        BufReader::with_capacity(cap, Cursor::new(input.to_vec()))
+    }
+
+    fn read<R: io::BufRead>(reader: &mut R, max: usize) -> Frame {
+        read_frame(reader, max).expect("frame read")
+    }
+
+    fn assert_line(frame: Frame, expected: &str) {
+        match frame {
+            Frame::Line(line) => assert_eq!(line, expected),
+            Frame::TooLong => panic!("expected a line, got an oversized frame"),
+            Frame::Eof => panic!("expected a line, got eof"),
+        }
+    }
+
+    #[test]
+    fn frames_within_limit_and_eof() {
+        let mut r = reader(b"{\"a\":1}\n{\"b\":2}\n", 3);
+        assert_line(read(&mut r, 64), "{\"a\":1}\n");
+        assert_line(read(&mut r, 64), "{\"b\":2}\n");
+        assert!(matches!(read(&mut r, 64), Frame::Eof));
+    }
+
+    #[test]
+    fn frame_limit_includes_the_newline() {
+        let mut r = reader(b"abcd\n", 16);
+        assert_line(read(&mut r, 5), "abcd\n");
+        let mut r = reader(b"abcd\n", 16);
+        assert!(matches!(read(&mut r, 4), Frame::TooLong));
+    }
+
+    #[test]
+    fn oversized_frame_is_drained_and_the_session_recovers() {
+        let mut input = vec![b'x'; 128];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"ok\":true}\n");
+        let mut r = reader(&input, 7);
+        assert!(matches!(read(&mut r, 64), Frame::TooLong));
+        assert_line(read(&mut r, 64), "{\"ok\":true}\n");
+        assert!(matches!(read(&mut r, 64), Frame::Eof));
+    }
+
+    #[test]
+    fn unterminated_final_frame_behaves_like_read_line() {
+        let mut r = reader(b"last", 2);
+        assert_line(read(&mut r, 16), "last");
+        assert!(matches!(read(&mut r, 16), Frame::Eof));
+
+        let mut r = reader(b"0123456789", 4);
+        assert!(matches!(read(&mut r, 8), Frame::TooLong));
+        assert!(matches!(read(&mut r, 8), Frame::Eof));
     }
 }
