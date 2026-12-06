@@ -138,30 +138,47 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
     let mut mesh = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
-    let mut cur: Vec<usize> = Vec::with_capacity(3);
+    let mut facet = None::<SmallVec<[usize; 3]>>;
     for line in text.lines() {
         let l = line.trim();
-        if let Some(rest) = l.strip_prefix("vertex") {
-            let mut nums = rest.split_whitespace();
-            let x: f64 = nums.next().ok_or("ASCII STL vertex x")?.parse().map_err(|e| format!("STL x: {e}"))?;
-            let y: f64 = nums.next().ok_or("ASCII STL vertex y")?.parse().map_err(|e| format!("STL y: {e}"))?;
-            let z: f64 = nums.next().ok_or("ASCII STL vertex z")?.parse().map_err(|e| format!("STL z: {e}"))?;
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err("ASCII STL contains non-finite vertex".into());
+        let mut nums = l.split_whitespace();
+        match nums.next() {
+            Some("facet") if facet.is_none() => {
+                facet = Some(SmallVec::new());
             }
-            let p = Vec3::new(x, y, z);
-            let vi = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
-            cur.push(vi);
-            if cur.len() == 3 {
-                if mesh.faces.len() >= MAX_IMPORT_FACES {
-                    return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
+            Some("endfacet") => {
+                let vertices = facet.take().ok_or("ASCII STL endfacet without facet")?;
+                let &[a, b, c] = vertices.as_slice() else {
+                    return Err("ASCII STL facet must contain three vertices".into());
+                };
+                if a != b && b != c && a != c {
+                    if mesh.faces.len() >= MAX_IMPORT_FACES {
+                        return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
+                    }
+                    mesh.add_face(SmallVec::from_slice(&[a, b, c]), 0, Some("imported"));
                 }
-                if cur[0] != cur[1] && cur[1] != cur[2] && cur[2] != cur[0] {
-                    mesh.add_face(SmallVec::from_slice(&cur), 0, Some("imported"));
-                }
-                cur.clear();
             }
+            Some("vertex") => {
+                let vertices = facet.as_mut().ok_or("ASCII STL vertex outside facet")?;
+                if vertices.len() == 3 {
+                    return Err("ASCII STL facet must contain three vertices".into());
+                }
+                let x: f64 = nums.next().ok_or("ASCII STL vertex x")?.parse().map_err(|e| format!("STL x: {e}"))?;
+                let y: f64 = nums.next().ok_or("ASCII STL vertex y")?.parse().map_err(|e| format!("STL y: {e}"))?;
+                let z: f64 = nums.next().ok_or("ASCII STL vertex z")?.parse().map_err(|e| format!("STL z: {e}"))?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("ASCII STL contains non-finite vertex".into());
+                }
+                let p = Vec3::new(x, y, z);
+                let vi = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                vertices.push(vi);
+            }
+            Some("facet") => return Err("ASCII STL facet is missing endfacet".into()),
+            _ => {}
         }
+    }
+    if facet.is_some() {
+        return Err("ASCII STL facet is missing endfacet".into());
     }
     if mesh.faces.is_empty() {
         return Err("STL contained no valid triangles".into());
