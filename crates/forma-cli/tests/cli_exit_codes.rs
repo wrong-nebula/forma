@@ -27,10 +27,17 @@ fn run_forma(args: &[&str], stdin_data: &str) -> (i32, String, String) {
 
 #[test]
 fn issue_84_strict_invariant_failure_exits_with_code_3() {
-    // 1. Self-intersecting torus in --strict mode exits 3
-    let (code, _, stderr) = run_forma(&["eval", "--strict", "-"], "a = torus(0.5, 1)\n");
-    assert_eq!(code, 3, "expected exit code 3 for strict self-intersection, stderr={stderr}");
+    // 1. Strict invariant failure (tangent spheres -> non-manifold) exits 3.
+    // (Spindle torus is now rejected earlier, by name, with exit 1.)
+    let (code, _, stderr) = run_forma(
+        &["eval", "--strict", "-"],
+        "a = sphere(1) | add(sphere(1, at=(2, 0, 0)))\n",
+    );
+    assert_eq!(code, 3, "expected exit code 3 for strict invariant failure, stderr={stderr}");
     assert!(stderr.contains("invariant violation"), "stderr={stderr}");
+    let (code_t, _, stderr_t) = run_forma(&["eval", "--strict", "-"], "a = torus(0.5, 1)\n");
+    assert_eq!(code_t, 1, "spindle torus is a named input error, stderr={stderr_t}");
+    assert!(stderr_t.contains("spindle torus"), "stderr={stderr_t}");
 
     // 2. Overlapping multi-shell array in --strict mode exits 3
     let (code2, _, stderr2) = run_forma(
@@ -40,7 +47,10 @@ fn issue_84_strict_invariant_failure_exits_with_code_3() {
     assert_eq!(code2, 3, "expected exit code 3 for overlapping shells, stderr={stderr2}");
 
     // 3. JSON mode still exits 3 on strict invariant failure
-    let (code3, stdout3, _) = run_forma(&["eval", "--strict", "--json", "-"], "a = torus(0.5, 1)\n");
+    let (code3, stdout3, _) = run_forma(
+        &["eval", "--strict", "--json", "-"],
+        "a = sphere(1) | add(sphere(1, at=(2, 0, 0)))\n",
+    );
     assert_eq!(code3, 3, "expected exit code 3 in --json mode, stdout={stdout3}");
     assert!(stdout3.contains("\"ok\":false"), "stdout={stdout3}");
 
