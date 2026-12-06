@@ -668,3 +668,57 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+/// Two unit cubes as two GLB primitives: the first has no material, the second is red.
+fn mixed_material_glb() -> Vec<u8> {
+    let faces: [[u16; 3]; 12] = [[0,2,1],[1,2,3],[4,5,6],[5,7,6],[0,1,4],[1,5,4],[2,6,3],[3,6,7],[0,4,2],[2,4,6],[1,3,5],[3,7,5]];
+    let mut bin: Vec<u8> = Vec::new();
+    let (mut views, mut accs, mut prims) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, ox) in [0.0f32, 3.0].into_iter().enumerate() {
+        let start = bin.len();
+        for x in [0.0, 1.0] { for y in [0.0f32, 1.0] { for z in [0.0f32, 1.0] {
+            for c in [ox + x, y, z] { bin.extend_from_slice(&c.to_le_bytes()); }
+        }}}
+        views.push(serde_json::json!({"buffer":0,"byteOffset":start,"byteLength":96,"target":34962}));
+        accs.push(serde_json::json!({"bufferView":views.len()-1,"componentType":5126,"count":8,"type":"VEC3","min":[ox,0,0],"max":[ox+1.0,1,1]}));
+        let istart = bin.len();
+        for f in faces { for i in f { bin.extend_from_slice(&i.to_le_bytes()); } }
+        views.push(serde_json::json!({"buffer":0,"byteOffset":istart,"byteLength":72,"target":34963}));
+        accs.push(serde_json::json!({"bufferView":views.len()-1,"componentType":5123,"count":36,"type":"SCALAR"}));
+        let mut p = serde_json::json!({"attributes":{"POSITION":accs.len()-2},"indices":accs.len()-1});
+        if k == 1 { p["material"] = serde_json::json!(0); }
+        prims.push(p);
+    }
+    let j = serde_json::json!({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+        "meshes":[{"primitives":prims}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}}],
+        "accessors":accs,"bufferViews":views,"buffers":[{"byteLength":bin.len()}]});
+    let mut js = j.to_string().into_bytes();
+    while js.len() % 4 != 0 { js.push(b' '); }
+    let mut out = Vec::new();
+    for v in [0x4654_6C67u32, 2, (12 + 8 + js.len() + 8 + bin.len()) as u32, js.len() as u32, 0x4E4F_534A] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&js);
+    for v in [bin.len() as u32, 0x004E_4942] { out.extend_from_slice(&v.to_le_bytes()); }
+    out.extend_from_slice(&bin);
+    out
+}
+
+
+#[test]
+fn issue_187_glb_primitive_without_material_keeps_the_default() {
+    let m = forma_core::import::import_mesh_bytes_with_opts(&mixed_material_glb(), "glb", None).unwrap();
+    assert_eq!(m.materials.len(), 2, "default slot + red");
+    assert_eq!(m.materials[0], forma_core::Material::default());
+    assert!((m.materials[1].color[0] - 1.0).abs() < 1e-5 && m.materials[1].color[1] < 1e-5, "{:?}", m.materials[1].color);
+    let red = m.faces.iter().filter(|f| f.mat_id == 1).count();
+    let plain = m.faces.iter().filter(|f| f.mat_id == 0).count();
+    assert_eq!((plain, red), (12, 12));
+
+    // The per-part reader (scene import) keeps the default slot too.
+    let parts = forma_core::import::read_glb_parts(&mixed_material_glb(), None).unwrap();
+    assert_eq!(parts.len(), 1);
+    let p = &parts[0].1;
+    assert_eq!(p.materials.len(), 2, "default slot + red");
+    assert_eq!(p.materials[0], forma_core::Material::default());
+    assert_eq!(p.faces.iter().filter(|f| f.mat_id == 0).count(), 12);
+}
