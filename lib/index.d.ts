@@ -62,6 +62,7 @@ export interface FormaInvariants {
   tris: number;
   watertight: boolean;
   non_manifold_edges: number;
+  non_manifold_verts: number;
   boundary_edges: number;
   euler: number;
   genus: number;
@@ -104,6 +105,7 @@ export interface FormaCylindricalFeature {
 
 export interface FormaWallThickness {
   min: number;
+  p01: number;
   median: number;
   samples: number;
 }
@@ -125,6 +127,16 @@ export interface FormaFeaturesResult {
   unit: FormaUnit | string;
   text: string;
   features: FormaMeshFeatures;
+}
+
+export interface FormaInspectResult {
+  ok: boolean;
+  elapsed_ms: number;
+  part: string;
+  unit: FormaUnit | string;
+  invariants: FormaInvariants;
+  features: FormaMeshFeatures;
+  text: string;
 }
 
 export interface FormaObservation {
@@ -224,6 +236,11 @@ export class FormaEngine {
   spec(opts?: EngineSpecOptions): string;
   /** Return an on-demand domain spec (`deform|curves|uv|remesh|scene`). */
   specTopic(topic: string): string;
+  /** Inspect raw mesh bytes (`.glb`, `.obj`, `.stl`) without mutating a session. */
+  inspectBytes(
+    bytes: Uint8Array,
+    opts?: { ext?: string; name?: string; unit?: FormaUnit | string; yup?: boolean }
+  ): FormaInspectResult;
   /** Create a new stateful modeling session. */
   createSession(): FormaSession;
 }

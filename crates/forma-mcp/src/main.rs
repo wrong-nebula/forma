@@ -229,9 +229,9 @@ fn export_single_path(
                 })
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_rendered();
+            let total_parts = scene.part_names().len() + scene.total_instance_count();
             let msg = format!(
-                "OK rendered {size}x{size} scene {view} preview '{p}' (parts={}) [{:.2}ms]",
-                scene.part_names().len(),
+                "OK rendered {size}x{size} scene {view} preview '{p}' (parts={total_parts}) [{:.2}ms]",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             Ok((msg, Some(bytes)))
@@ -241,9 +241,9 @@ fn export_single_path(
                 .export_blueprint_svg_scene(&path)
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_exported();
+            let total_parts = scene.part_names().len() + scene.total_instance_count();
             let msg = format!(
-                "OK drew scene engineering blueprint '{p}' (parts={}) [{:.2}ms]",
-                scene.part_names().len(),
+                "OK drew scene engineering blueprint '{p}' (parts={total_parts}) [{:.2}ms]",
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             Ok((msg, None))
@@ -252,9 +252,9 @@ fn export_single_path(
                 .export_scene_path(&path)
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_exported();
+            let total_parts = scene.part_names().len() + scene.total_instance_count();
             let msg = format!(
-                "OK exported multi-node scene '{p}' ({byte_len} bytes, parts={})",
-                scene.part_names().len()
+                "OK exported multi-node scene '{p}' ({byte_len} bytes, parts={total_parts})"
             );
             Ok((msg, None))
         }
@@ -304,7 +304,7 @@ fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bo
     if is_scene || part.is_some() {
         return None;
     }
-    let count = scene.part_names().len();
+    let count = scene.part_names().len() + scene.total_instance_count();
     if count <= 1 {
         return None;
     }
@@ -342,7 +342,11 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
-            let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+            let size = args
+                .get("size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512)
+                .clamp(128, 2048) as usize;
             let view = args
                 .get("view")
                 .and_then(|v| v.as_str())
@@ -458,7 +462,11 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
-            let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+            let size = args
+                .get("size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512)
+                .clamp(128, 2048) as usize;
             let view = args
                 .get("view")
                 .and_then(|v| v.as_str())
@@ -1313,6 +1321,48 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
             partial.text.contains(&format!("failed after eval succeeded (scene at r{})", scene.revision())),
             "{}",
             partial.text
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mcp_instances_and_clamped_png_size() {
+        let tmp_dir = std::env::temp_dir().join(format!("forma-mcp-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut scene = Scene::new();
+
+        let ev = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "proto = box(1, 1, 1)\ninst(proto, at=[(3, 0, 0), (6, 0, 0)])" }),
+        );
+        assert!(!ev.is_error, "{}", ev.text);
+
+        let single_glb = tmp_dir.join("single.glb");
+        let single_res = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": single_glb.to_str().expect("utf8 path") }),
+        );
+        assert!(!single_res.is_error, "{}", single_res.text);
+        assert!(
+            single_res.text.contains("NOTE: exported last part 'proto' only (parts=3)"),
+            "{}",
+            single_res.text
+        );
+
+        let scene_png = tmp_dir.join("scene-clamped.png");
+        let png_res = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": scene_png.to_str().expect("utf8 path"), "scene": true, "size": 64, "view": "iso" }),
+        );
+        assert!(!png_res.is_error, "{}", png_res.text);
+        assert!(
+            png_res.text.contains("OK rendered 128x128 scene iso preview") && png_res.text.contains("(parts=3)"),
+            "{}",
+            png_res.text
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

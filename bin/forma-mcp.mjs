@@ -7,12 +7,13 @@
  */
 
 import { readFileSync } from "node:fs";
-import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, stat, writeFile } from "node:fs/promises";
 import { dirname, extname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadForma } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { preloadLocalAssets } from "./local-assets.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -158,7 +159,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
   }
   const ext = extname(p).replace(/^\./, "").toLowerCase();
   if (isScene) {
-    const partsCount = Object.keys(session.inspect().parts ?? {}).length;
+    const partsCount = Number(session.syncStatus().parts ?? 0);
     if (ext === "png") {
       const t0 = performance.now();
       const bytes = session.exportViewPngBytes({ size, view, scene: true });
@@ -180,7 +181,8 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
       ];
     }
     if (ext === "blend") {
-      await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), p);
+      await writeBlendFromGlbBytes(session._exportGlbUnmarked({ scene: true }), p);
+      session._markExported();
       const byteLen = (await stat(p)).size;
       return [`OK exported multi-node scene '${p}' (${byteLen} bytes, parts=${partsCount})`, null];
     }
@@ -197,7 +199,8 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     return [`OK rendered ${size}x${size} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
   }
   if (ext === "blend") {
-    await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
+    await writeBlendFromGlbBytes(session._exportGlbUnmarked({ part, scene: false }), p);
+    session._markExported();
   } else {
     const writtenBytes = session.exportBytes(ext, { part, size });
     await writeFile(p, writtenBytes);
@@ -224,22 +227,6 @@ function multiPartSingleExportNote(session, part, isScene) {
   return `NOTE: exported last part '${last}' only (parts=${count}); pass scene=true for all parts`;
 }
 
-async function preloadLocalAssets(session, code) {
-  const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
-  const seen = new Set();
-  for (const m of code.matchAll(re)) {
-    const key = m[1].trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    try {
-      const bytes = await readFile(key);
-      session.insertAsset(key, bytes);
-    } catch {
-      // Let Forma's own load() report missing/invalid files cleanly
-    }
-  }
-}
-
 async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
@@ -260,7 +247,7 @@ async function handleToolCall(engine, session, name, args) {
       }
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) ? args.size : 512;
+      const size = Math.min(2048, Math.max(128, Number.isInteger(args.size) && args.size >= 0 ? args.size : 512));
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
       const pngs = [];
@@ -306,7 +293,7 @@ async function handleToolCall(engine, session, name, args) {
       const paths = collectExportPaths(args);
       const part = typeof args.part === "string" ? args.part.trim() : "";
       const isScene = args.scene === true;
-      const size = Number.isInteger(args.size) ? args.size : 512;
+      const size = Math.min(2048, Math.max(128, Number.isInteger(args.size) && args.size >= 0 ? args.size : 512));
       const view =
         typeof args.view === "string" && args.view.trim().length > 0 ? args.view.trim() : "quad";
       const lines = [];
@@ -458,5 +445,5 @@ async function runServer() {
 
 runServer().catch((err) => {
   process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+  process.exitCode = 1;
 });

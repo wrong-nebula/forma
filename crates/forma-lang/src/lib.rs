@@ -316,4 +316,14 @@ mod tests {
         let e_load = eval_script(&mut s, Dialect::Pipe, "a = load()").unwrap_err();
         assert!(e_load.contains("(usage: load(\"path.glb|obj|stl\", yup=))"), "{e_load}");
     }
+
+    #[test]
+    fn test_crlf_backslash_line_continuation() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let script = "p = box(2, 2, 2) \\\r\n  | bevel(vertical, 0.2) \\\r\n  | move(0, 0, 1)\r\n";
+        let obs = eval_script(&mut s, Dialect::Pipe, script).expect("CRLF continuation should parse");
+        assert!(obs.ok, "{}", obs.text);
+        assert!(obs.parts.contains_key("p"));
+    }
 }
