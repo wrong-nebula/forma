@@ -76,6 +76,24 @@ fn glb_overflow_and_obj_isize_min_return_clean_err() {
 }
 
 #[test]
+fn glb_import_ignores_base_color_alpha_for_opaque_materials() {
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let bin: Vec<u8> = positions.into_iter().flat_map(f32::to_le_bytes).collect();
+    for (alpha_mode, alpha) in [("", 1.0), (r#""alphaMode":"OPAQUE","#, 1.0), (r#""alphaMode":"BLEND","#, 0.5)] {
+        let doc = r#"{
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}], "nodes":[{"mesh":0}],
+            "buffers":[{"byteLength":36}], "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "materials":[{ALPHA_MODE"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,0.5]}}]
+        }"#.replace("ALPHA_MODE", alpha_mode);
+        let mesh = read_glb_bytes(&make_glb(&doc, &bin)).unwrap();
+        let mat = &mesh.materials[mesh.faces[0].mat_id as usize];
+        assert_eq!(mat.color[3], alpha, "material with {alpha_mode:?}");
+    }
+}
+
+#[test]
 fn remesh_voxel_handles_huge_and_infinite_voxel_size() {
     let b = make_box(1.0, 1.0, 1.0, 1);
     let r_inf = remesh_voxel(&b, f64::INFINITY, 1).expect("inf voxel size must not panic");

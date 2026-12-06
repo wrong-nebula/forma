@@ -630,6 +630,8 @@ fn read_glb_geometry(
                     }
                     let mval = mats_arr?.get(mi)?;
                     let pbr = mval.get("pbrMetallicRoughness");
+                    // glTF 2.0: alpha is ignored unless alphaMode is BLEND or MASK (default OPAQUE).
+                    let uses_alpha = matches!(mval.get("alphaMode").and_then(|v| v.as_str()), Some("BLEND" | "MASK"));
                     let col = pbr
                         .and_then(|p| p.get("baseColorFactor"))
                         .and_then(|v| v.as_array())
@@ -639,7 +641,7 @@ fn read_glb_geometry(
                                 a[0].as_f64().unwrap_or(0.7) as f32,
                                 a[1].as_f64().unwrap_or(0.7) as f32,
                                 a[2].as_f64().unwrap_or(0.7) as f32,
-                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).filter(|_| uses_alpha).unwrap_or(1.0) as f32,
                             ])
                         })
                         .unwrap_or([0.72, 0.75, 0.80, 1.0]);
