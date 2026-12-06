@@ -313,6 +313,18 @@ fn multi_part_single_export_note(scene: &Scene, part: Option<&str>, is_scene: bo
     ))
 }
 
+/// Warn when a requested PNG size exceeds the render limit (only if a `.png` is being written).
+fn png_size_warning<S: AsRef<str>>(paths: &[S], size: usize) -> Option<String> {
+    let writes_png = paths
+        .iter()
+        .any(|p| p.as_ref().to_ascii_lowercase().ends_with(".png"));
+    if writes_png {
+        forma_core::render::render_size_clamp_warning(size)
+    } else {
+        None
+    }
+}
+
 fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResult {
     match name {
         "eval" => {
@@ -369,6 +381,9 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
             }
             if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
                 lines.push(note);
+            }
+            if let Some(warn) = png_size_warning(&out_paths, size) {
+                lines.push(warn);
             }
             ToolCallResult::ok_with_pngs(lines.join("\n"), pngs)
         }
@@ -480,6 +495,9 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
             }
             if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
                 messages.push(note);
+            }
+            if let Some(warn) = png_size_warning(&paths, size) {
+                messages.push(warn);
             }
             ToolCallResult::ok_with_pngs(messages.join("\n"), pngs)
         }
@@ -682,6 +700,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_size_warning_only_for_oversized_png_outputs() {
+        let max = forma_core::render::max_render_size();
+        let warn = png_size_warning(&["a.glb", "preview.PNG"], max + 1).expect("oversized png warns");
+        assert!(warn.starts_with("WARN: render size"), "{warn}");
+        assert!(warn.contains("FORMA_MAX_RENDER_SIZE"), "{warn}");
+        assert!(png_size_warning(&["a.glb", "a.step"], max + 1).is_none(), "no png, no warning");
+        assert!(png_size_warning(&["preview.png"], 64).is_none(), "rounding up is silent");
+        assert!(png_size_warning(&["preview.png"], max).is_none(), "at the limit is fine");
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {
