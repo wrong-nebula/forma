@@ -668,3 +668,19 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+#[test]
+fn issue_186_section_loop_count_does_not_depend_on_model_scale() {
+    use forma_core::primitives::make_cylinder;
+    use forma_core::spatial::section_z;
+    for (r, h) in [(0.001, 0.02), (1.0, 20.0), (1000.0, 20.0)] {
+        let c = make_cylinder(r, h, 64, 1);
+        assert_eq!(section_z(&c, 0.0).loops, 1, "cylinder r={r}");
+    }
+    // A pipe has two loops at any scale.
+    for s in [0.001, 1.0, 1000.0] {
+        let p = forma_core::primitives::make_pipe(2.0 * s, s, 20.0 * s, 64, 1).unwrap();
+        assert_eq!(section_z(&p, 0.0).loops, 2, "pipe scale={s}");
+    }
+}
