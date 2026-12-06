@@ -240,28 +240,54 @@ fn resolve_common(args: &Value) -> std::result::Result<CommonResolved, String> {
     })
 }
 
-fn handle_print_check(args: &Value) -> (bool, String) {
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn handle_print_check(args: &Value) -> (bool, String, Option<Vec<u8>>) {
     let resolved = match resolve_common(args) {
         Ok(r) => r,
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
     let heatmap_out = match opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out") {
         Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
 
     let report = resolved
         .loaded_mm
         .audit(resolved.printer, resolved.material, &DfmOptions::default());
 
+    let mut heatmap_png = None;
     if let Some(ref hm_path) = heatmap_out {
         match resolved.loaded_mm.render_heatmap_png(&report, 512) {
             Ok(png) => {
                 if let Err(e) = std::fs::write(hm_path, &png) {
-                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"));
+                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"), None);
                 }
+                heatmap_png = Some(png);
             }
-            Err(e) => return (true, format!("ERR: {e}")),
+            Err(e) => return (true, format!("ERR: {e}"), None),
         }
     }
 
@@ -271,24 +297,24 @@ fn handle_print_check(args: &Value) -> (bool, String) {
         resolved.unit_scale,
         heatmap_out,
     );
-    match serde_json::to_string_pretty(&out) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
+    match serde_json::to_string(&out) {
+        Ok(text) => (false, text, heatmap_png),
+        Err(e) => (true, format!("ERR: json serialization failed: {e}"), None),
     }
 }
 
-fn handle_print_prep(args: &Value) -> (bool, String) {
+fn handle_print_prep(args: &Value) -> (bool, String, Option<Vec<u8>>) {
     let resolved = match resolve_common(args) {
         Ok(r) => r,
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
     let out_path = match opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out") {
         Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
     let heatmap_out = match opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out") {
         Ok(v) => v.map(str::to_string),
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
 
     let (oriented, mut orient_res) = match resolved.loaded_mm.auto_orient_mm(
@@ -297,7 +323,7 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         &DfmOptions::default(),
     ) {
         Ok(v) => v,
-        Err(e) => return (true, format!("ERR: {e}")),
+        Err(e) => return (true, format!("ERR: {e}"), None),
     };
 
     if let Some(ref path_str) = out_path {
@@ -311,26 +337,36 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         match oriented.export_to_format_bytes(ext, resolved.printer, resolved.material, &opts_3mf) {
             Ok(bytes) => {
                 if let Err(e) = std::fs::write(p, &bytes) {
-                    return (true, format!("ERR: failed writing '{path_str}': {e}"));
+                    return (true, format!("ERR: failed writing '{path_str}': {e}"), None);
                 }
             }
-            Err(e) => return (true, format!("ERR: {e}")),
+            Err(e) => return (true, format!("ERR: {e}"), None),
         }
     }
 
+    let mut heatmap_png = None;
     if let Some(ref hm_path) = heatmap_out {
         match oriented.render_heatmap_png(&orient_res.report, 512) {
             Ok(png) => {
                 if let Err(e) = std::fs::write(hm_path, &png) {
-                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"));
+                    return (true, format!("ERR: failed writing heatmap '{hm_path}': {e}"), None);
                 }
+                heatmap_png = Some(png);
             }
-            Err(e) => return (true, format!("ERR: {e}")),
+            Err(e) => return (true, format!("ERR: {e}"), None),
         }
     }
 
-    let top_candidates: Vec<OrientCandidate> =
-        orient_res.candidates.drain(..).take(5).collect();
+    let best_idx = orient_res.best.index;
+    orient_res
+        .candidates
+        .sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.index.cmp(&b.index)));
+    let top_candidates: Vec<OrientCandidate> = orient_res
+        .candidates
+        .drain(..)
+        .filter(|c| c.index != best_idx)
+        .take(4)
+        .collect();
     let report = McpCheckOutput::from_report(
         orient_res.report,
         oriented.part_count(),
@@ -346,9 +382,9 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         out: out_path,
         heatmap_out,
     };
-    match serde_json::to_string_pretty(&out) {
-        Ok(text) => (false, text),
-        Err(e) => (true, format!("ERR: json serialization failed: {e}")),
+    match serde_json::to_string(&out) {
+        Ok(text) => (false, text, heatmap_png),
+        Err(e) => (true, format!("ERR: json serialization failed: {e}"), None),
     }
 }
 
@@ -416,7 +452,7 @@ fn handle_print_export(args: &Value) -> (bool, String) {
         bbox_max_mm: bb.max.to_array(),
         size_mm: sz.to_array(),
     };
-    match serde_json::to_string_pretty(&out) {
+    match serde_json::to_string(&out) {
         Ok(text) => (false, text),
         Err(e) => (true, format!("ERR: json serialization failed: {e}")),
     }
@@ -436,22 +472,28 @@ fn handle_print_profiles(args: &Value) -> (bool, String) {
         "materials": list_materials(tech),
         "heat_inserts": list_heat_inserts(),
     });
-    match serde_json::to_string_pretty(&payload) {
+    match serde_json::to_string(&payload) {
         Ok(text) => (false, text),
         Err(e) => (true, format!("ERR: json serialization failed: {e}")),
     }
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> (bool, String) {
+fn handle_tool_call(name: &str, args: &Value) -> (bool, String, Option<Vec<u8>>) {
     if !args.is_object() {
-        return (true, "ERR: 'arguments' must be an object".into());
+        return (true, "ERR: 'arguments' must be an object".into(), None);
     }
     match name {
         "print_check" => handle_print_check(args),
         "print_prep" => handle_print_prep(args),
-        "print_export" => handle_print_export(args),
-        "print_profiles" => handle_print_profiles(args),
-        other => (true, format!("ERR: unknown tool '{other}'")),
+        "print_export" => {
+            let (err, text) = handle_print_export(args);
+            (err, text, None)
+        }
+        "print_profiles" => {
+            let (err, text) = handle_print_profiles(args);
+            (err, text, None)
+        }
+        other => (true, format!("ERR: unknown tool '{other}'"), None),
     }
 }
 
@@ -517,12 +559,24 @@ pub fn handle_jsonrpc_value(req: &Value) -> Option<Value> {
                 None | Some(Value::Null) => json!({}),
                 Some(v) => v.clone(),
             };
-            let (is_err, text) = handle_tool_call(name, &args);
+            let (is_err, text, maybe_png) = handle_tool_call(name, &args);
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            if !is_err {
+                if let Some(png) = maybe_png {
+                    if !png.is_empty() {
+                        content.push(json!({
+                            "type": "image",
+                            "data": base64_encode(&png),
+                            "mimeType": "image/png"
+                        }));
+                    }
+                }
+            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": text }],
+                    "content": content,
                     "isError": is_err
                 }
             })

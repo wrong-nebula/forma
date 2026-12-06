@@ -817,10 +817,12 @@ pub unsafe extern "C" fn forma_session_features(
         match scene.features(part_opt.as_deref()) {
             Ok((name, feats)) => {
                 let text = feats.summary(name, scene.unit);
+                let compact_text = feats.compact_summary(name);
                 let payload = json!({
                     "part": name,
                     "unit": scene.unit.symbol(),
                     "text": text,
+                    "compact_text": compact_text,
                     "features": feats,
                 })
                 .to_string();

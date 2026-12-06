@@ -200,9 +200,12 @@ fn valid_mirror_and_align_axes_act_on_that_axis() {
 #[test]
 fn pipe_unknown_names_get_a_suggestion_and_the_accepted_list() {
     let e = pipe_err("p = bx(1,1,1)");
-    assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && e.contains("accepted:"), "{e}");
+    assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && !e.contains("accepted:"), "{e}");
     let e = pipe_err("p = box(1,1,1) | bevell(all, 0.1)");
-    assert!(e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'"), "{e}");
+    assert!(e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'") && !e.contains("accepted:"), "{e}");
+    let e = pipe_err("p = foobarxyz(1,1,1)");
+    assert!(e.contains("accepted:") && e.contains("box") && e.lines().count() == 1, "{e}");
+    let e = pipe_err("p = box(1,1,1) | foobarxyz()");
     assert!(e.contains("accepted:") && e.contains("bevel") && e.lines().count() == 1, "{e}");
     let e = pipe_err("p = box(1,1,1, foo=3)");
     assert!(e.contains("box()") && e.contains("unknown keyword argument 'foo'") && e.contains("valid:"), "{e}");

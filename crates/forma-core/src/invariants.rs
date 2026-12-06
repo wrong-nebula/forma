@@ -401,7 +401,7 @@ impl MeshInvariants {
         } else {
             "BAD"
         };
-        let mut s = format!(
+        format!(
             "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
             self.verts,
             self.faces,
@@ -418,17 +418,21 @@ impl MeshInvariants {
             self.size[0],
             self.size[1],
             self.size[2],
-        );
-        if !self.tags.is_empty() {
-            let tag_str: Vec<String> = self
-                .tags
-                .iter()
-                .take(8)
-                .map(|(k, v)| format!("{k}({v})"))
-                .collect();
-            s.push_str(&format!("\n  tags: {}", tag_str.join(" ")));
+        )
+    }
+
+    /// Format the per-part face tag histogram on demand (used by single-part `inspect(part=...)`).
+    pub fn tags_line(&self) -> Option<String> {
+        if self.tags.is_empty() {
+            return None;
         }
-        s
+        let tag_str: Vec<String> = self
+            .tags
+            .iter()
+            .take(8)
+            .map(|(k, v)| format!("{k}({v})"))
+            .collect();
+        Some(format!("  tags: {}", tag_str.join(" ")))
     }
 }
 
