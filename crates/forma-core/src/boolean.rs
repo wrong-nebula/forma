@@ -3089,6 +3089,18 @@ fn boolean_op_unchecked(
         (Vec3::new(3.13e-5, 2.71e-5, -2.29e-5), 1.0 + 3.7e-5, (0.013, -0.017, 0.011)),
         (Vec3::new(-4.19e-5, -3.53e-5, 2.81e-5), 1.0 - 4.1e-5, (-0.019, 0.014, -0.016)),
     ];
+    // Keep the exact result. A crack from two nearly coincident seam points (closer than
+    // 1e-4 of the part) is welded shut here, before any retry nudges the tool.
+    if bad0 > 0 && bad0 <= 64 && !res.faces.is_empty() {
+        let size = res.aabb().size();
+        let mut welded = res.clone();
+        if weld_tiny_cracks(&mut welded, 1e-4 * size.x.max(size.y).max(size.z))
+            && count_bad_or_unoriented_edges(&welded) == 0
+        {
+            return Ok(unnormalize(welded));
+        }
+    }
+    let exact = if bad0 > 0 && !res.faces.is_empty() { Some(res.clone()) } else { None };
     let mut best = res;
     let mut best_bad = bad0;
     let c = b_ref.aabb().center();
@@ -3141,7 +3153,165 @@ fn boolean_op_unchecked(
         }
     }
 
+    // Last resort: when only a handful of seam edges stay open around tiny cracks or holes (far
+    // below the part's size), weld or close them and keep the exact coordinates.
+    for cand in exact.into_iter().chain(std::iter::once(best.clone())) {
+        let size = cand.aabb().size();
+        let span = 2e-2 * size.x.max(size.y).max(size.z);
+        let mut welded = cand.clone();
+        if weld_tiny_cracks(&mut welded, span * 0.005) && count_bad_or_unoriented_edges(&welded) == 0 {
+            return Ok(unnormalize(welded));
+        }
+        let mut filled = cand;
+        if close_tiny_holes(&mut filled, span) && count_bad_or_unoriented_edges(&filled) == 0 {
+            return Ok(unnormalize(filled));
+        }
+    }
+
     Ok(unnormalize(best))
+}
+
+type HalfEdges = std::collections::HashSet<(usize, usize)>;
+
+/// Half-edges of `mesh` and the ones without a twin (open seam edges).
+fn open_half_edges(mesh: &PolyMesh) -> (HalfEdges, Vec<(usize, usize)>) {
+    let mut half = std::collections::HashSet::new();
+    for f in &mesh.faces {
+        let n = f.verts.len();
+        for i in 0..n {
+            let (u, v) = (f.verts[i], f.verts[(i + 1) % n]);
+            if u != v {
+                half.insert((u, v));
+            }
+        }
+    }
+    let open = half.iter().copied().filter(|&(u, v)| !half.contains(&(v, u))).collect();
+    (half, open)
+}
+
+/// Merge vertices on open seam edges that lie within `eps` of each other (a crack left by two
+/// nearly coincident intersection points) and drop faces that collapse. Returns `true` if any
+/// vertex was merged.
+fn weld_tiny_cracks(mesh: &mut PolyMesh, eps: f64) -> bool {
+    let (_, open) = open_half_edges(mesh);
+    let mut verts: Vec<usize> = open.iter().flat_map(|&(u, v)| [u, v]).collect();
+    verts.sort_unstable();
+    verts.dedup();
+    if verts.is_empty() || verts.len() > 64 {
+        return false;
+    }
+    let mut map: Vec<usize> = (0..mesh.verts.len()).collect();
+    let mut merged = false;
+    for (i, &a) in verts.iter().enumerate() {
+        for &b in &verts[i + 1..] {
+            let (ra, rb) = (map[a], map[b]);
+            if ra != rb && (mesh.verts[a] - mesh.verts[b]).len() <= eps {
+                let (keep, gone) = (ra.min(rb), ra.max(rb));
+                for m in map.iter_mut() {
+                    if *m == gone {
+                        *m = keep;
+                    }
+                }
+                merged = true;
+            }
+        }
+    }
+    if !merged {
+        return false;
+    }
+    for f in &mut mesh.faces {
+        for v in f.verts.iter_mut() {
+            *v = map[*v];
+        }
+        f.verts.dedup();
+        while f.verts.len() > 1 && f.verts.first() == f.verts.last() {
+            f.verts.pop();
+        }
+    }
+    mesh.faces.retain(|f| f.verts.len() >= 3);
+    true
+}
+
+/// Close boundary loops of at most 16 edges whose extent is under `max_span` with a fan of
+/// triangles. Returns `true` only if every open edge was part of such a loop; otherwise the mesh
+/// is left as it was.
+fn close_tiny_holes(mesh: &mut PolyMesh, max_span: f64) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let (half, boundary) = open_half_edges(mesh);
+    if boundary.is_empty() || boundary.len() > 64 {
+        return false;
+    }
+    let mut next: HashMap<usize, usize> = HashMap::new();
+    for &(u, v) in &boundary {
+        if next.insert(u, v).is_some() {
+            return false; // two open edges leave one vertex: not a simple hole
+        }
+    }
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut rings: Vec<Vec<usize>> = Vec::new();
+    for &(start, _) in &boundary {
+        if used.contains(&start) {
+            continue;
+        }
+        let mut lp = vec![start];
+        let mut cur = start;
+        loop {
+            let Some(&nx) = next.get(&cur) else { return false };
+            if nx == start {
+                break;
+            }
+            if lp.len() > 16 || lp.contains(&nx) {
+                return false;
+            }
+            lp.push(nx);
+            cur = nx;
+        }
+        if lp.len() < 3 {
+            return false;
+        }
+        let (mut lo, mut hi) = (mesh.verts[lp[0]], mesh.verts[lp[0]]);
+        for &v in &lp {
+            lo = lo.min(mesh.verts[v]);
+            hi = hi.max(mesh.verts[v]);
+        }
+        let ext = hi - lo;
+        if ext.x.max(ext.y).max(ext.z) > max_span {
+            return false;
+        }
+        used.extend(lp.iter().copied());
+        // The fill runs against the boundary: reverse the loop, then fan it from a corner whose
+        // diagonals are not mesh edges already (they would become non-manifold).
+        let mut ring: Vec<usize> = lp.into_iter().rev().collect();
+        let n = ring.len();
+        let Some(r) = (0..n).find(|&r| {
+            (2..n - 1).all(|k| {
+                let (p, q) = (ring[r], ring[(r + k) % n]);
+                !half.contains(&(p, q)) && !half.contains(&(q, p))
+            })
+        }) else {
+            return false;
+        };
+        ring.rotate_left(r);
+        rings.push(ring);
+    }
+    for ring in rings {
+        // Borrow material, op id and tags from the face across the first rim edge.
+        let (a, b) = (ring[1], ring[0]);
+        let rim = mesh.faces.iter().position(|f| {
+            let n = f.verts.len();
+            (0..n).any(|i| f.verts[i] == a && f.verts[(i + 1) % n] == b)
+        });
+        let (mat, op, tags) = rim.map_or((0, 0, Default::default()), |r| {
+            let f = &mesh.faces[r];
+            (f.mat_id, f.op_id, f.tags.clone())
+        });
+        for k in 1..ring.len() - 1 {
+            let fi = mesh.add_face(smallvec::smallvec![ring[0], ring[k], ring[k + 1]], op, None);
+            mesh.faces[fi].mat_id = mat;
+            mesh.faces[fi].tags = tags.clone();
+        }
+    }
+    true
 }
 
 /// Apply a pairwise-disjoint group of tools in one batch, automatically falling back to
