@@ -1263,6 +1263,12 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek(), Tok::RParen | Tok::Eof) {
             if let Tok::Ident(k) = self.peek().clone() {
                 if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
+                    if kw_args.contains_key(&k) {
+                        return Err(format!(
+                            "line {}: duplicate keyword argument '{k}'",
+                            self.line()
+                        ));
+                    }
                     self.bump();
                     self.bump();
                     let arg_start = self.pos;
