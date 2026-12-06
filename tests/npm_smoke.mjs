@@ -394,6 +394,11 @@ section(flange, 0.0)
   assert.equal(mcpResponses.length, 12);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
+  const inspectTool = mcpResponses[1].result.tools.find((t) => t.name === "inspect");
+  assert.ok(
+    inspectTool.inputSchema.properties.topic.enum.includes("normals"),
+    `inspect topic enum must advertise normals: ${JSON.stringify(inspectTool.inputSchema.properties.topic.enum)}`
+  );
   for (let i = 2; i <= 9; i++) {
     assert.equal(
       mcpResponses[i].result.isError,

@@ -97,7 +97,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "remesh", "scene"],
+                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene"],
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
@@ -696,6 +696,25 @@ mod tests {
     }
 
     #[test]
+    fn normals_topic_is_advertised_and_served() {
+        let schema = tools_schema();
+        let tools = schema.as_array().unwrap();
+        let inspect = tools.iter().find(|t| t["name"] == "inspect").unwrap();
+        let topics = inspect["inputSchema"]["properties"]["topic"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(
+            topics.iter().any(|t| t == "normals"),
+            "inspect topic enum must advertise `normals`: {topics:?}"
+        );
+
+        let mut scene = Scene::new();
+        let served = handle_tool_call(&mut scene, "inspect", &json!({ "topic": "normals" }));
+        assert!(!served.is_error, "{}", served.text);
+        assert!(served.text.contains("Smooth Normals"), "{}", served.text);
+    }
+
+    #[test]
     fn schema_and_tool_parity() {
         let schema = tools_schema();
         let tools = schema.as_array().unwrap();
@@ -703,7 +722,7 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "remesh", "scene"])
+            json!(["deform", "curves", "uv", "normals", "remesh", "scene"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 
