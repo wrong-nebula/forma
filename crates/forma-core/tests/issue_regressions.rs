@@ -668,3 +668,22 @@ fn remesh_bisect_direct_watertight_across_offsets_and_hollow_shells() {
         hd_inv.volume
     );
 }
+
+
+#[test]
+fn issue_185_features_probe_concave_caps_from_points_on_the_face() {
+    use forma_core::curves::make_extrude_2d_with_holes;
+    // A U: its 8-corner caps have their vertex average in the open notch.
+    let u = make_extrude_2d_with_holes(
+        &[(0.0, 0.0), (6.0, 0.0), (6.0, 4.0), (5.0, 4.0), (5.0, 1.0), (1.0, 1.0), (1.0, 4.0), (0.0, 4.0)],
+        &[],
+        0.0,
+        0.5,
+        1,
+    )
+    .unwrap();
+    let f = forma_core::features::extract_features(&u);
+    let line = f.summary("a", forma_core::units::Unit::default());
+    assert!(line.contains("sym=XZ"), "{line}");
+    assert!(line.contains("wall_min=0.500"), "{line}");
+}
