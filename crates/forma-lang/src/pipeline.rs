@@ -38,6 +38,9 @@ enum Tok {
     Minus,
     Star,
     Slash,
+    Percent,
+    Pow,
+    FloorDiv,
     Newline,
     Eof,
 }
@@ -59,6 +62,9 @@ impl Tok {
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
             Tok::Slash => "'/'".into(),
+            Tok::Percent => "'%'".into(),
+            Tok::Pow => "'**'".into(),
+            Tok::FloorDiv => "'//'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
         }
@@ -71,6 +77,9 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
     let mut i = 0;
     let mut line = 1usize;
     let mut depth = 0i32;
+    // True while only whitespace has been seen since the last newline: a `//`
+    // there is a comment (C-style), while inline `a // b` is floor division.
+    let mut at_line_start = true;
 
     while i < chars.len() {
         let c = chars[i];
@@ -83,7 +92,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             line += 1;
             continue;
         }
-        if c == '#' {
+        if c == '#' || (at_line_start && c == '/' && i + 1 < chars.len() && chars[i + 1] == '/') {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
@@ -92,6 +101,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
         if c == '\n' {
             line += 1;
             i += 1;
+            at_line_start = true;
             if depth == 0 {
                 // Consume the entire contiguous run of whitespace/newlines/comments in O(N) total
                 // time; if the next real character is '|', suppress the newline (multi-line pipe).
@@ -101,7 +111,9 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                         i += 1;
                     } else if chars[i] == ' ' || chars[i] == '\t' || chars[i] == '\r' {
                         i += 1;
-                    } else if chars[i] == '#' {
+                    } else if chars[i] == '#'
+                        || (chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/')
+                    {
                         while i < chars.len() && chars[i] != '\n' {
                             i += 1;
                         }
@@ -116,6 +128,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             continue;
         }
+        at_line_start = false;
         match c {
             '(' => { depth += 1; out.push((Tok::LParen, line)); i += 1; }
             ')' => { depth -= 1; out.push((Tok::RParen, line)); i += 1; }
@@ -126,8 +139,26 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '|' => { out.push((Tok::Pipe, line)); i += 1; }
             '+' => { out.push((Tok::Plus, line)); i += 1; }
             '-' => { out.push((Tok::Minus, line)); i += 1; }
-            '*' => { out.push((Tok::Star, line)); i += 1; }
-            '/' => { out.push((Tok::Slash, line)); i += 1; }
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    out.push((Tok::Pow, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Star, line));
+                    i += 1;
+                }
+            }
+            '^' => { out.push((Tok::Pow, line)); i += 1; }
+            '%' => { out.push((Tok::Percent, line)); i += 1; }
+            '/' => {
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    out.push((Tok::FloorDiv, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Slash, line));
+                    i += 1;
+                }
+            }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
             '"' | '\'' => {
                 let q = c;
@@ -396,6 +427,17 @@ fn check_allowed_kwargs(kw: &HashMap<String, Val>, allowed: &[&str], ctx: &str) 
     }
 }
 
+/// Compact number for error messages: plain for human-scale values,
+/// scientific for tiny/huge (1e-308 must not print 300 digits).
+fn fmt_num(v: f64) -> String {
+    if v == 0.0 || (1e-4..1e7).contains(&v.abs()) {
+        let s = format!("{v}");
+        if s.len() <= 12 { s } else { format!("{v:.6}") }
+    } else {
+        format!("{v:e}")
+    }
+}
+
 fn warn_if_clamped(scene: &mut Scene, op: &str, param: &str, requested: usize, lo: usize, hi: usize) {
     if requested < lo || requested > hi {
         let clamped = requested.clamp(lo, hi);
@@ -408,8 +450,10 @@ fn warn_if_clamped(scene: &mut Scene, op: &str, param: &str, requested: usize, l
 /// Maximum number of positional arguments each function accepts.
 fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
-        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
-        "atan2" => 2,
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" | "floor"
+        | "ceil" | "round" => 1,
+        "atan2" | "min" | "max" => 2,
+        "clamp" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -490,7 +534,8 @@ const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "sheet", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "load_scene", "load_solid", "bezier", "nurbs",
     "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "group", "inst", "instance", "sqrt", "sin",
-    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad", "floor", "ceil", "round",
+    "min", "max", "clamp",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -564,8 +609,11 @@ fn is_builtin_name(name: &str) -> bool {
 
 fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
+        "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" | "floor"
+        | "ceil" | "round" => &["x"],
         "atan2" => &["y", "x"],
+        "min" | "max" => &["a", "b"],
+        "clamp" => &["x", "lo", "hi"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -593,7 +641,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" | "load_solid" => &["path", "yup"],
-        "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"],
         _ => return None,
     })
 }
@@ -976,17 +1024,40 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash) {
+        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent | Tok::FloorDiv) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
             let ctx = format!("line {line}: arithmetic");
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = match op {
+                Tok::Star => a * b,
+                Tok::Slash => a / b,
+                // Euclidean remainder (sign follows the divisor, like Python's %):
+                // grid math like `i % 10` stays in [0, 10) for negative i too.
+                Tok::Percent => a.rem_euclid(b),
+                _ => (a / b).floor(),
+            };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
         Ok(lhs)
+    }
+
+    /// Power binds tighter than unary minus on its left (`-2**2 == -4`, Python-style)
+    /// and is right-associative (`2**3**2 == 2**(3**2)`); the exponent may be signed.
+    fn parse_power(&mut self) -> Result<Val, String> {
+        let base = self.parse_atom()?;
+        if matches!(self.peek(), Tok::Pow) {
+            let line = self.line();
+            self.bump();
+            let exp = self.parse_unary()?;
+            let ctx = format!("line {line}: arithmetic");
+            let a = base.as_num(&ctx)?;
+            let b = exp.as_num(&ctx)?;
+            return Ok(Val::Num(check_finite(a.powf(b), &ctx)?));
+        }
+        Ok(base)
     }
 
     fn parse_unary(&mut self) -> Result<Val, String> {
@@ -1000,7 +1071,7 @@ impl<'a> Parser<'a> {
             self.bump();
             self.parse_unary()
         } else {
-            self.parse_atom()
+            self.parse_power()
         };
         self.leave();
         res
@@ -1116,53 +1187,132 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// List comprehension with one or more `for var in range(...)` clauses
+    /// (`[(x, y) for x in range(3) for y in range(x)]`). Each clause's range
+    /// arguments are re-evaluated per outer iteration, so inner ranges may
+    /// depend on outer loop variables.
     fn parse_list_comp(&mut self, body_start: usize, for_pos: usize, line: usize) -> Result<Val, String> {
         let ctx = format!("line {line}: list comprehension");
         if body_start == for_pos {
             return Err(format!("{ctx}: missing expression before 'for'"));
         }
-        self.pos = for_pos + 1; // past 'for'
-        let var_name = match self.bump() {
-            Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
-            other => {
-                return Err(format!(
-                    "{ctx}: expected loop variable name after 'for', got {}",
-                    other.describe()
-                ))
+        // Collect clauses: (variable name, token position of the range '(').
+        // Range arguments are only scanned here (balanced-paren skip); they are
+        // evaluated during iteration so they can reference outer variables.
+        let mut clauses: Vec<(String, usize)> = Vec::new();
+        self.pos = for_pos;
+        loop {
+            self.bump(); // 'for'
+            let var_name = match self.bump() {
+                Tok::Ident(s) if !matches!(s.as_str(), "for" | "in" | "def") => s,
+                other => {
+                    return Err(format!(
+                        "{ctx}: expected loop variable name after 'for', got {}",
+                        other.describe()
+                    ))
+                }
+            };
+            match self.bump() {
+                Tok::Ident(ref s) if s == "in" => {}
+                other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
             }
-        };
-        match self.bump() {
-            Tok::Ident(ref s) if s == "in" => {}
-            other => return Err(format!("{ctx}: expected 'in' after '{var_name}', got {}", other.describe())),
+            match self.bump() {
+                Tok::Ident(ref s) if s == "range" => {}
+                other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
+            }
+            if !matches!(self.peek(), Tok::LParen) {
+                return Err(format!("{ctx}: expected '(' after 'range', got {}", self.peek().describe()));
+            }
+            clauses.push((var_name, self.pos));
+            // Skip the balanced (...) of range arguments.
+            let mut depth = 0i32;
+            loop {
+                match self.bump() {
+                    Tok::LParen | Tok::LBracket => depth += 1,
+                    Tok::RParen | Tok::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Tok::Eof => return Err(format!("{ctx}: unclosed 'range(' in list comprehension")),
+                    _ => {}
+                }
+            }
+            match self.peek() {
+                Tok::Ident(s) if s == "for" => continue,
+                _ => break,
+            }
         }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => return Err(format!("{ctx}: expected 'range(...)' after 'in', got {}", other.describe())),
+        self.expect(&Tok::RBracket)?;
+        let after_bracket = self.pos;
+
+        let saved: Vec<(String, Option<Val>)> = clauses
+            .iter()
+            .map(|(name, _)| (name.clone(), self.vars.get(name).cloned()))
+            .collect();
+        let mut out: Vec<Val> = Vec::new();
+        let eval_res = self.eval_comp_clauses(&clauses, 0, body_start, for_pos, &ctx, &mut out);
+        for (name, prev) in saved {
+            match prev {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
+            }
         }
+        self.pos = after_bracket;
+        eval_res?;
+        Ok(Val::List(out))
+    }
+
+    fn eval_comp_clauses(
+        &mut self,
+        clauses: &[(String, usize)],
+        idx: usize,
+        body_start: usize,
+        for_pos: usize,
+        ctx: &str,
+        out: &mut Vec<Val>,
+    ) -> Result<(), String> {
+        if idx == clauses.len() {
+            self.pos = body_start;
+            let item = self.parse_pipe()?;
+            if self.pos != for_pos {
+                return Err(format!(
+                    "line {}: unexpected {} before 'for' in list comprehension",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
+            out.push(item);
+            return Ok(());
+        }
+        let (var_name, range_pos) = &clauses[idx];
+        self.pos = *range_pos;
         let (r_pos, r_kw) = self.parse_call_args()?;
         if !r_kw.is_empty() {
             return Err(format!("{ctx}: range() accepts positional arguments only"));
         }
         let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
+            1 => (0i64, whole_int(r_pos[0].as_num(ctx)?, ctx)?, 1i64),
             2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
+                whole_int(r_pos[0].as_num(ctx)?, ctx)?,
+                whole_int(r_pos[1].as_num(ctx)?, ctx)?,
                 1i64,
             ),
             3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
+                whole_int(r_pos[0].as_num(ctx)?, ctx)?,
+                whole_int(r_pos[1].as_num(ctx)?, ctx)?,
+                whole_int(r_pos[2].as_num(ctx)?, ctx)?,
             ),
             n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
         };
         if step == 0 {
             return Err(format!("{ctx}: range() step must not be 0"));
         }
-        self.expect(&Tok::RBracket)?;
-        let after_bracket = self.pos;
-
         let count_i64: i64 = if step > 0 {
             if stop <= start {
                 0
@@ -1174,49 +1324,23 @@ impl<'a> Parser<'a> {
         } else {
             (start - stop + (-step) - 1) / (-step)
         };
-        if count_i64 as usize > MAX_COMP_ITERS {
+        if count_i64 < 0 || count_i64 as usize > MAX_COMP_ITERS {
             return Err(format!(
                 "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
             ));
         }
-        let count = count_i64 as usize;
-
-        let prev_var = self.vars.get(&var_name).cloned();
-        let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
-                self.comp_steps += 1;
-                if self.comp_steps > MAX_TOTAL_COMP_STEPS {
-                    return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
-                    ));
-                }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
-                self.pos = body_start;
-                let item = self.parse_pipe()?;
-                if self.pos != for_pos {
-                    return Err(format!(
-                        "line {}: unexpected {} before 'for' in list comprehension",
-                        self.line(),
-                        self.peek().describe()
-                    ));
-                }
-                out.push(item);
+        for i in 0..count_i64 {
+            self.comp_steps += 1;
+            if self.comp_steps > MAX_TOTAL_COMP_STEPS {
+                return Err(format!(
+                    "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
+                ));
             }
-            Ok(out)
-        })();
-
-        match prev_var {
-            Some(v) => {
-                self.vars.insert(var_name, v);
-            }
-            None => {
-                self.vars.remove(&var_name);
-            }
+            let cur_val = start + i * step;
+            self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
+            self.eval_comp_clauses(clauses, idx + 1, body_start, for_pos, ctx, out)?;
         }
-        self.pos = after_bracket;
-        Ok(Val::List(eval_res?))
+        Ok(())
     }
 
     fn eval_macro_call(
@@ -1434,6 +1558,28 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_degrees(), "deg")?)),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "floor" => return Ok(Val::Num(get_num(0, "x", None)?.floor())),
+            "ceil" => return Ok(Val::Num(get_num(0, "x", None)?.ceil())),
+            "round" => return Ok(Val::Num(get_num(0, "x", None)?.round())),
+            "min" => {
+                let a = get_num(0, "a", None)?;
+                let b = get_num(1, "b", None)?;
+                return Ok(Val::Num(a.min(b)));
+            }
+            "max" => {
+                let a = get_num(0, "a", None)?;
+                let b = get_num(1, "b", None)?;
+                return Ok(Val::Num(a.max(b)));
+            }
+            "clamp" => {
+                let x = get_num(0, "x", None)?;
+                let lo = get_num(1, "lo", None)?;
+                let hi = get_num(2, "hi", None)?;
+                if lo > hi {
+                    return Err(format!("{ctx}: clamp lo ({lo}) must not exceed hi ({hi})"));
+                }
+                return Ok(Val::Num(x.clamp(lo, hi)));
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
@@ -1530,7 +1676,18 @@ impl<'a> Parser<'a> {
             }
             "units" | "unit" => {
                 let name = pos.first().or_else(|| kw.get("unit")).or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing unit name (m, cm, mm, um, in, ft)"))?.as_str(&ctx)?;
-                self.scene.unit = forma_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
+                let new_unit = forma_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
+                if new_unit != self.scene.unit && !self.scene.part_names().is_empty() {
+                    // Coordinates are stored raw; relabelling mid-scene does not
+                    // rescale existing parts, which silently mixes scales.
+                    self.scene.push_warning(format!(
+                        "units: scene unit changed {} -> {} with {} part(s) already built; existing coordinates are NOT rescaled (set units before building)",
+                        self.scene.unit,
+                        new_unit,
+                        self.scene.part_names().len()
+                    ));
+                }
+                self.scene.unit = new_unit;
                 return Ok(Val::Bool(true));
             }
             "undo" => {
@@ -1716,7 +1873,7 @@ impl<'a> Parser<'a> {
                 let sy = get_num_any(1, &["sy", "y", "d", "depth"], Some(sx))?;
                 let sz = get_num_any(2, &["sz", "z", "h", "height"], Some(sy))?;
                 if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
-                    return Err(format!("{ctx}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"));
+                    return Err(format!("{ctx}: box requires positive dimensions (sx={}, sy={}, sz={})", fmt_num(sx), fmt_num(sy), fmt_num(sz)));
                 }
                 forma_core::primitives::make_box(sx, sy, sz, op_id)
             }
@@ -1724,7 +1881,7 @@ impl<'a> Parser<'a> {
                 let r = get_num_any(0, &["r", "radius"], None)?;
                 let h = get_num_any(1, &["h", "height", "len", "length"], None)?;
                 if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
-                    return Err(format!("{ctx}: cyl requires positive radius and height (r={r}, h={h})"));
+                    return Err(format!("{ctx}: cyl requires positive radius and height (r={}, h={})", fmt_num(r), fmt_num(h)));
                 }
                 let segs = whole_count(get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
@@ -1737,7 +1894,7 @@ impl<'a> Parser<'a> {
                 let r1 = get_num_any(1, &["r1", "r_top"], None)?;
                 let h = get_num_any(2, &["h", "height"], None)?;
                 if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
-                    return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
+                    return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={}, r1={}, h={})", fmt_num(r0), fmt_num(r1), fmt_num(h)));
                 }
                 let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
@@ -1748,7 +1905,7 @@ impl<'a> Parser<'a> {
             "sphere" => {
                 let r = get_num_any(0, &["r", "radius"], None)?;
                 if !r.is_finite() || r <= 1e-9 {
-                    return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
+                    return Err(format!("{ctx}: sphere requires positive radius (r={})", fmt_num(r)));
                 }
                 let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
@@ -1758,7 +1915,10 @@ impl<'a> Parser<'a> {
                 let maj = get_num_any(0, &["R", "major"], None)?;
                 let min = get_num_any(1, &["r", "minor"], None)?;
                 if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
-                    return Err(format!("{ctx}: torus requires positive major and minor radii (R={maj}, r={min})"));
+                    return Err(format!("{ctx}: torus requires positive major and minor radii (R={}, r={})", fmt_num(maj), fmt_num(min)));
+                }
+                if min > maj {
+                    return Err(format!("{ctx}: torus minor radius r={} exceeds major radius R={} (spindle torus is self-intersecting, not a valid solid)", fmt_num(min), fmt_num(maj)));
                 }
                 let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "torus", "segs", segs, 6, 96);
@@ -1986,9 +2146,21 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
-                self.scene
+                let loaded = self
+                    .scene
                     .load_asset_mesh_with_opts(path_or_key, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let union = kw
+                    .get("union")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                if union {
+                    forma_core::boolean::union_components(&loaded, op_id)
+                        .map_err(|e| format!("{ctx}: union=true: {e}"))?
+                } else {
+                    loaded
+                }
             }
             _ => {
                 let mut known: Vec<&str> = CALL_NAMES.to_vec();

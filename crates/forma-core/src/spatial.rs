@@ -12,7 +12,13 @@ use std::f64::consts::PI;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClearanceReport {
     pub min_distance: f64,
+    /// Surfaces touch or interpenetrate (min_distance == 0). Kept for compatibility;
+    /// use `penetrating` / `contact` to tell a flush mate from a volumetric overlap.
     pub intersecting: bool,
+    /// Volumetric interpenetration (deep piercing or full containment).
+    pub penetrating: bool,
+    /// Flush surface contact without interpenetration (parts mating face-to-face).
+    pub contact: bool,
     pub closest_a: [f64; 3],
     pub closest_b: [f64; 3],
     pub aabb_gap: [f64; 3],
@@ -20,10 +26,16 @@ pub struct ClearanceReport {
 
 impl ClearanceReport {
     pub fn summary(&self, a_name: &str, b_name: &str) -> String {
-        if self.intersecting {
+        if self.penetrating {
             format!(
                 "clearance({a_name}, {b_name}): INTERSECTING (min_dist=0.0000, aabb_gap=[{:.3},{:.3},{:.3}])",
                 self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
+            )
+        } else if self.contact {
+            format!(
+                "clearance({a_name}, {b_name}): CONTACT min_dist=0.0000 closest_a=[{:.3},{:.3},{:.3}] closest_b=[{:.3},{:.3},{:.3}]",
+                self.closest_a[0], self.closest_a[1], self.closest_a[2],
+                self.closest_b[0], self.closest_b[1], self.closest_b[2],
             )
         } else {
             format!(
@@ -574,11 +586,37 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = (1e-5 * scale).min(1e-5);
     let contact_eps2 = contact_eps * contact_eps;
-    let intersecting = d2 < contact_eps2 || (d2.is_finite() && bba.overlaps(&bbb, 0.0)
-        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
+    let contained = d2.is_finite() && bba.overlaps(&bbb, 0.0)
+        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
+    let touching = d2 < contact_eps2;
+    // Distinguish a flush mate (face-to-face contact, the normal way assembled
+    // parts sit) from volumetric interpenetration, matching classify_contact/lint.
+    let penetrating = contained || (touching && {
+        let mut union_bb = bba;
+        union_bb.include(bbb.min);
+        union_bb.include(bbb.max);
+        let uscale = union_bb.size().len().max(1e-9);
+        let ov = [
+            bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x),
+            bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y),
+            bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z),
+        ];
+        let flush_eps = 1e-4 * uscale;
+        if ov.iter().any(|&o| o <= flush_eps) {
+            false
+        } else {
+            let bvh_a = SpatialBvh::build(&tris_a);
+            let bvh_b = SpatialBvh::build(&tris_b);
+            has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b, &bba, &bbb, uscale)
+        }
+    });
+    let contact = touching && !penetrating;
+    let intersecting = touching || contained;
     ClearanceReport {
         min_distance: if intersecting { 0.0 } else { d2.sqrt() },
         intersecting,
+        penetrating,
+        contact,
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,

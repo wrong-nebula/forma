@@ -261,14 +261,23 @@ section(flange, 0.0)
   }
   assert.equal(badFlagCode, 2, "unknown flag must exit with code 2");
 
-  // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1)
+  // Issue #84: strict invariant violation exits with status 3 (while syntax error exits 1).
+  // Spindle torus is rejected earlier as a named input error (exit 1).
   let strictFailCode = 0;
   try {
-    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = torus(0.5, 1)\n", stdio: "pipe" });
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = sphere(1) | add(sphere(1, at=(2, 0, 0)))\n", stdio: "pipe" });
   } catch (err) {
     strictFailCode = err.status;
   }
   assert.equal(strictFailCode, 3, "strict invariant violation must exit with code 3");
+
+  let spindleCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "-"], { input: "a = torus(0.5, 1)\n", stdio: "pipe" });
+  } catch (err) {
+    spindleCode = err.status;
+  }
+  assert.equal(spindleCode, 1, "spindle torus must exit with code 1 (named input error)");
 
   let syntaxErrCode = 0;
   try {
@@ -430,7 +439,7 @@ section(flange, 0.0)
   assert.ok(lintText.includes("OK lint: 0 findings"), lintText);
   // Verify auto-critique piggybacks onto MCP eval when an intersection is introduced
   const clashText = mcpResponses[9].result.content[0].text;
-  assert.ok(clashText.includes("lint[WARN|PART_INTERSECTION]"), clashText);
+  assert.ok(clashText.includes("lint[INFO|PART_INTERSECTION]"), clashText);
   // Verify progressive-topic op error includes inline usage hint
   assert.equal(mcpResponses[10].result.isError, true);
   assert.ok(mcpResponses[10].result.content[0].text.includes("(usage: solidify(t, offset=-1.0, open_top=false))"), mcpResponses[10].result.content[0].text);
