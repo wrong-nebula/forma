@@ -352,6 +352,20 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
+    let out_unit = match req.get("unit").and_then(|v| v.as_str()) {
+        Some(u) => match forma_core::Unit::parse(u) {
+            Ok(unit) => unit,
+            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+        },
+        None => forma_core::Unit::default(),
+    };
+    // glTF positions are always metres (and `.glb` export scales back to metres), so
+    // convert them to the requested unit like `load()` does. `.obj`/`.stl` carry no
+    // unit and are read as model units, matching their export.
+    let k = out_unit.meters_per_unit();
+    if in_fmt.trim_start_matches('.').eq_ignore_ascii_case("glb") && k != 1.0 {
+        mesh.scale(forma_core::math::Vec3::new(1.0 / k, 1.0 / k, 1.0 / k));
+    }
 
     if let Some(scale_val) = req.get("scale") {
         let scale_vec = if let Some(s) = scale_val.as_f64() {
@@ -395,13 +409,6 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         };
     }
 
-    let out_unit = match req.get("unit").and_then(|v| v.as_str()) {
-        Some(u) => match forma_core::Unit::parse(u) {
-            Ok(unit) => unit,
-            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
-        },
-        None => forma_core::Unit::default(),
-    };
     let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match out_fmt.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
@@ -711,6 +718,56 @@ mod tests {
         assert_eq!(parse_worker_count(Some("abc"), 4), 4);
         assert_eq!(parse_worker_count(None, 4), 4);
         assert_eq!(parse_worker_count(Some("8"), 4), 8);
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn process_converts_glb_metres_to_the_requested_unit() {
+        use forma_core::export::export_mesh_bytes;
+        use forma_core::math::Vec3;
+        use forma_core::primitives::make_box;
+
+        let process = |in_fmt: &str, asset: &[u8], out_fmt: &str, unit: &str| {
+            let body = json!({
+                "asset_base64": base64_encode(asset),
+                "input_format": in_fmt,
+                "output_format": out_fmt,
+                "unit": unit,
+            });
+            let resp = handle_process(body.to_string().as_bytes());
+            assert_eq!(resp.status, 200, "{in_fmt}->{out_fmt} unit={unit}");
+            forma_core::import::import_mesh_bytes(&resp.body, out_fmt).unwrap().aabb().size()
+        };
+        let close = |a: Vec3, b: Vec3| (a - b).len() < 1e-6 * b.len();
+
+        // A GLB is in metres on both ends, so GLB -> GLB keeps its size for every unit.
+        let glb = export_mesh_bytes(&make_box(0.1, 0.2, 0.3, 1), "glb").unwrap();
+        let metres = forma_core::import::read_glb_bytes(&glb).unwrap().aabb().size();
+        for unit in ["m", "cm", "mm", "in"] {
+            let size = process("glb", &glb, "glb", unit);
+            assert!(close(size, metres), "unit={unit}: {size:?} != {metres:?}");
+        }
+        // Unit-less STL output carries the model in the requested unit.
+        assert!(close(process("glb", &glb, "stl", "mm"), metres * 1000.0));
+        // Unit-less STL input is already in model units and is left alone.
+        let stl = export_mesh_bytes(&make_box(10.0, 20.0, 30.0, 1), "stl").unwrap();
+        let size = process("stl", &stl, "stl", "mm");
+        assert!(close(size, Vec3::new(10.0, 20.0, 30.0)), "{size:?}");
     }
 
     #[test]
