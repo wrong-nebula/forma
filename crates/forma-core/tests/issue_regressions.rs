@@ -611,6 +611,21 @@ fn text3d_names_unsupported_characters() {
 }
 
 #[test]
+fn loft_rejects_duplicate_section_elevations() {
+    use forma_core::primitives::make_loft;
+    let sq = || vec![(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let err = make_loft(&[(0.0, sq()), (1.0, sq()), (1.0, sq())], 24, 1).unwrap_err();
+    assert!(
+        err.contains("loft requires distinct section elevations")
+            && err.contains("z=1 is repeated"),
+        "{err}"
+    );
+    let err = make_loft(&[(2.0, sq()), (0.0, sq()), (2.0, sq())], 24, 2).unwrap_err();
+    assert!(err.contains("z=2 is repeated"), "{err}");
+    assert!(make_loft(&[(0.0, sq()), (2.0, sq())], 24, 3).is_ok());
+}
+
+#[test]
 fn revolve_rejects_negative_and_non_finite_radii() {
     use forma_core::primitives::make_revolve;
     let err = make_revolve(&[(0.0, 0.0), (1.0, 0.0), (-0.5, 1.0), (0.0, 1.0)], 32, 1).unwrap_err();
