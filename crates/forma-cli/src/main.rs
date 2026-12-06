@@ -1,7 +1,7 @@
 //! forma: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
@@ -24,7 +24,7 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
            forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
@@ -45,6 +45,8 @@ fn print_help() {
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --json                Emit machine-readable JSON observation to stdout\n\
+           --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
+           --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
          \n\
          EXAMPLES:\n\
            forma eval --scene --out scene.glb --render preview.png scene.forma\n\
@@ -240,6 +242,7 @@ fn main() {
     let is_draw_cmd = args[0] == "draw";
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
+    let mut export_settings = forma_core::ExportSettings::default();
     let mut strict = true;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
@@ -364,6 +367,26 @@ fn main() {
                 export_scene = true;
                 i += 1;
             }
+            "--pivot" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --pivot requires value (origin|center|base)");
+                    process::exit(2);
+                }
+                export_settings.pivot = forma_core::Pivot::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--smooth" => {
+                let deg = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0);
+                let Some(deg) = deg else {
+                    eprintln!("ERR: --smooth requires an angle in degrees (e.g. 35; 0 = flat)");
+                    process::exit(2);
+                };
+                export_settings.smooth_deg = Some(deg.min(180.0));
+                i += 2;
+            }
             arg if arg.starts_with('-') && arg != "-" => {
                 eprintln!("ERR: unknown flag '{arg}'. Run `forma --help`.");
                 process::exit(2);
@@ -410,6 +433,8 @@ fn main() {
     scene.strict_manifold = strict;
     scene.allow_fs_import = allow_fs_import;
     scene.fs_import_root = fs_import_root;
+    // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
+    scene.export_settings = export_settings;
     if let Some(u) = unit {
         scene.unit = u;
     }

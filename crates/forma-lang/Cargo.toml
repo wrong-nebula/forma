@@ -8,5 +8,8 @@ license.workspace = true
 [dependencies]
 forma-core = { path = "../forma-core" }
 
+[dev-dependencies]
+serde_json = "1.0"
+
 [lints]
 workspace = true

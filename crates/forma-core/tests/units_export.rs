@@ -143,6 +143,28 @@ fn single_part_glb_preserves_the_selected_name_in_bytes_and_on_disk() {
 }
 
 #[test]
+fn single_part_glb_keeps_its_name_when_an_export_pivot_moves_the_node() {
+    let mut scene = Scene::new();
+    scene.export_settings.pivot = forma_core::Pivot::Base;
+    let mut raised = slab();
+    for v in raised.verts.iter_mut() {
+        v.z += 40.0;
+    }
+    scene.set_part("lid", raised).unwrap();
+
+    let bytes = scene.export_part_glb_bytes(None).unwrap();
+    let json = glb_json(&bytes);
+    assert_eq!(json["nodes"][0]["name"], "lid");
+    assert!(json["nodes"][0]["translation"].is_array(), "the pivot should translate the node: {}", json["nodes"][0]);
+
+    let path = std::env::temp_dir().join(format!("forma-named-pivot-part-{}.glb", std::process::id()));
+    scene.export(&path, Some("lid")).unwrap();
+    let file_bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(file_bytes, bytes);
+}
+
+#[test]
 fn glb_is_scaled_to_metres_because_gltf_is_defined_in_metres() {
     // 100 x 50 x 20 mm == 0.1 x 0.05 x 0.02 m. glTF is Y-up: extent = [x, z, y].
     let mm = export_mesh_bytes_with_unit(&slab(), "glb", Unit::Millimeter).unwrap();

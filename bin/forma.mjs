@@ -18,7 +18,7 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
+      `  forma-3d eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--critique] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d lint [--unit UNIT] [--strict|--no-strict] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
@@ -129,6 +129,8 @@ async function main() {
   let includeRawBox = false;
   let asJson = false;
   let exportScene = false;
+  let pivot = null;
+  let smoothDeg = null;
   let outPath = null;
   let renderPath = null;
   let drawPath = null;
@@ -172,6 +174,17 @@ async function main() {
       asJson = true;
     } else if (a === "--scene") {
       exportScene = true;
+    } else if (a === "--pivot") {
+      pivot = requireVal(args, i++, a, "value (origin|center|base)").trim().toLowerCase();
+      if (!["origin", "world", "center", "centre", "base", "bottom"].includes(pivot)) {
+        usageErr(`unknown pivot '${pivot}' (expected origin, center, base)`);
+      }
+    } else if (a === "--smooth") {
+      const raw = requireVal(args, i++, a, "angle in degrees (e.g. 35; 0 = flat)");
+      smoothDeg = Number(raw);
+      if (raw.trim() === "" || !Number.isFinite(smoothDeg) || smoothDeg < 0) {
+        usageErr(`--smooth requires an angle in degrees (e.g. 35; 0 = flat), got '${raw}'`);
+      }
     } else if (a.startsWith("-") && a !== "-") {
       usageErr(`unknown flag '${a}'. Run 'forma-3d --help'.`);
     } else if (inFile !== null) {
@@ -198,6 +211,11 @@ async function main() {
         usageErr(err instanceof Error ? err.message : String(err));
       }
     }
+    // --pivot / --smooth set scene export defaults; `pivot(...)` / `smooth(...)` in the script override them.
+    const exportDefaults = [];
+    if (pivot !== null) exportDefaults.push(`pivot("${pivot}")`);
+    if (smoothDeg !== null) exportDefaults.push(smoothDeg > 0 ? `smooth(${Math.min(smoothDeg, 180)})` : "flat()");
+    if (exportDefaults.length > 0) session.eval(exportDefaults.join("\n") + "\n", { dialect: "pipe", strict });
     const obs = session.eval(src, { dialect, strict });
 
     const partCount = Object.keys(obs.parts ?? {}).length;
