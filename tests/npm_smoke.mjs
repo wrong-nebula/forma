@@ -19,6 +19,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "forma-npm-test-"));
 
+function sceneNodeNames(path) {
+  const glb = readFileSync(path);
+  const doc = JSON.parse(glb.toString("utf8", 20, 20 + glb.readUInt32LE(12)));
+  return doc.scenes[doc.scene].nodes.map((index) => doc.nodes[index].name).sort();
+}
+
 try {
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
@@ -229,6 +235,7 @@ section(flange, 0.0)
   assert.ok(noSceneRun.err.includes("--scene"), `expected --scene hint on stderr, got: ${noSceneRun.err}`);
 
   const multiSceneObj = join(tmp, "multi-scene.obj");
+  const multiSceneGlb = join(tmp, "multi-scene.glb");
   const multiScene3mf = join(tmp, "multi-scene.3mf");
   const multiSceneStl = join(tmp, "multi-scene.stl");
   const multiSceneStep = join(tmp, "multi-scene.step");
@@ -242,13 +249,14 @@ section(flange, 0.0)
   const sceneObjText = readFileSync(multiSceneObj, "utf-8");
   assert.ok(sceneObjText.includes("o base") && sceneObjText.includes("o steam"), "CLI --scene .obj exports all parts");
   assert.ok(statSync(multiSceneIsoPng).size > 500 && statSync(multiSceneSvg).size > 500);
-  for (const p of [multiScene3mf, multiSceneStl, multiSceneStep]) {
+  for (const p of [multiSceneGlb, multiScene3mf, multiSceneStl, multiSceneStep]) {
     execFileSync(process.execPath, [cli, "eval", "--scene", "--out", p], {
       input: multiCode,
       encoding: "utf-8",
     });
     assert.ok(statSync(p).size > 200, `CLI --scene export empty: ${p}`);
   }
+  assert.deepEqual(sceneNodeNames(multiSceneGlb), ["base", "steam"]);
   const helpText = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf-8" });
   assert.ok(helpText.includes("KEY OPTIONS:") && helpText.includes("--scene"), "CLI --help explains --scene");
 
@@ -423,6 +431,7 @@ section(flange, 0.0)
   assert.ok(pngContent[0].text.includes("NOTE: exported last part 'p1' only (parts=3); pass scene=true for all parts"), pngContent[0].text);
   assert.equal(pngContent[1].type, "image");
   assert.equal(pngContent[1].mimeType, "image/png");
+  assert.deepEqual(sceneNodeNames(mcpSceneGlb), ["p0", "p1", "p2"]);
   assert.ok(Buffer.from(pngContent[1].data, "base64").subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpSceneGlb).size > 200 && statSync(mcpPng).size > 1000 && statSync(mcpIsoPng).size > 1000 && statSync(mcpSvg).size > 500);
   // Verify MCP inspect({ lint: true }) reports clean lint

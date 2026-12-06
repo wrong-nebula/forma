@@ -69,6 +69,31 @@ diff: +flange (vol=2.576)
 query: section(part, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.000]..[2.000,1.000] size=[4.000,2.000]
 ```
 
+### Export two named parts in one GLB
+
+The pin sits on the base. Use `--scene` to export both parts together.
+
+```bash
+forma eval --strict --scene --out assembly.glb <<'EOF'
+units("mm")
+base = box(40, 30, 5, z0=0)
+pin = cyl(2, 10, z0=5)
+EOF
+```
+
+For the same export over MCP, pass these arguments to `eval` in a fresh session.
+
+```json
+{
+  "code": "units(\"mm\")\nbase = box(40, 30, 5, z0=0)\npin = cyl(2, 10, z0=5)",
+  "strict": true,
+  "scene": true,
+  "out": ["assembly.glb"]
+}
+```
+
+Open `assembly.glb` in a glTF viewer. The scene tree should contain two independently selectable mesh nodes, `base` and `pin`. Exporting one merged mesh is a separate workflow ([#68](https://github.com/wrong-nebula/forma/issues/68)).
+
 ---
 
 ## 3. Token-Efficient Agent Loop
