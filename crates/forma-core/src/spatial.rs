@@ -13,6 +13,8 @@ use std::f64::consts::PI;
 pub struct ClearanceReport {
     pub min_distance: f64,
     pub intersecting: bool,
+    #[serde(default)]
+    pub flush_contact: bool,
     pub closest_a: [f64; 3],
     pub closest_b: [f64; 3],
     pub aabb_gap: [f64; 3],
@@ -23,6 +25,11 @@ impl ClearanceReport {
         if self.intersecting {
             format!(
                 "clearance({a_name}, {b_name}): INTERSECTING (min_dist=0.0000, aabb_gap=[{:.3},{:.3},{:.3}])",
+                self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
+            )
+        } else if self.flush_contact {
+            format!(
+                "clearance({a_name}, {b_name}): CONTACT (min_dist=0.0000, aabb_gap=[{:.3},{:.3},{:.3}])",
                 self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
             )
         } else {
@@ -526,15 +533,6 @@ fn closest_surfaces_with_bvh(
     best
 }
 
-fn closest_surfaces(a: &[FastTri], b: &[FastTri], bounds_b: &Aabb) -> (f64, Vec3, Vec3) {
-    if b.len() > 24 && a.len() > 8 {
-        let bvh_b = SpatialBvh::build(b);
-        closest_surfaces_with_bvh(a, b, Some(&bvh_b), bounds_b)
-    } else {
-        closest_surfaces_with_bvh(a, b, None, bounds_b)
-    }
-}
-
 /// With disjoint surfaces, containment is constant on each connected component.
 /// Sample each used component once, including smaller islands after the first.
 fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) -> bool {
@@ -559,7 +557,8 @@ fn has_contained_component(mesh: &PolyMesh, other: &[FastTri], bounds: &Aabb) ->
     false
 }
 
-/// Minimum surface distance with contact and solid containment detection.
+/// Minimum surface distance with flush-contact vs. volumetric-intersection detection,
+/// consistent with `classify_pair_contact` (`lint`).
 pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let bba = a.aabb();
     let bbb = b.aabb();
@@ -570,15 +569,46 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     ];
     let tris_a = mesh_tris(a);
     let tris_b = mesh_tris(b);
-    let (d2, pa, pb) = closest_surfaces(&tris_a, &tris_b, &bbb);
+    let bvh_b = if tris_b.len() > 24 && tris_a.len() > 8 {
+        Some(SpatialBvh::build(&tris_b))
+    } else {
+        None
+    };
+    let (d2, pa, pb) = closest_surfaces_with_bvh(&tris_a, &tris_b, bvh_b.as_ref(), &bbb);
     let scale = bba.size().len().max(bbb.size().len()).max(1e-12);
     let contact_eps = (1e-5 * scale).min(1e-5);
     let contact_eps2 = contact_eps * contact_eps;
-    let intersecting = d2 < contact_eps2 || (d2.is_finite() && bba.overlaps(&bbb, 0.0)
-        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba)));
+    let ov_x = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps = 1e-4 * scale;
+    let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
+    let contained = d2.is_finite()
+        && aabb_strictly_overlaps
+        && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
+    let touching = d2 < contact_eps2;
+
+    let (intersecting, flush_contact) = if contained {
+        (true, false)
+    } else if !touching {
+        (false, false)
+    } else if !aabb_strictly_overlaps {
+        // AABBs overlap by <= 1e-4*scale along at least one axis: flush mating contact.
+        (false, true)
+    } else {
+        let bvh_b_ref = bvh_b.unwrap_or_else(|| SpatialBvh::build(&tris_b));
+        let bvh_a = SpatialBvh::build(&tris_a);
+        if has_deep_penetration(&tris_a, &tris_b, &bvh_a, &bvh_b_ref, &bba, &bbb, scale) {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    };
+
     ClearanceReport {
-        min_distance: if intersecting { 0.0 } else { d2.sqrt() },
+        min_distance: if intersecting || flush_contact { 0.0 } else { d2.sqrt() },
         intersecting,
+        flush_contact,
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,
