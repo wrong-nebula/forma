@@ -515,10 +515,22 @@ impl PolyMesh {
             return out;
         }
         if n == 4 {
-            // Split along shorter diagonal to avoid sliver triangles on quads
+            // Split along the shorter diagonal to avoid slivers, but only along a diagonal that lies
+            // inside the quad: on a concave quad the other split folds one triangle back over the
+            // other (#183), so both halves must face the same way as the quad itself.
+            let p = [self.verts[fv[0]], self.verts[fv[1]], self.verts[fv[2]], self.verts[fv[3]]];
+            let qn = self.face_normal(fi);
+            let faces_out = |a: usize, b: usize, c: usize| (p[b] - p[a]).cross(p[c] - p[a]).dot(qn) > 0.0;
+            let ok02 = faces_out(0, 1, 2) && faces_out(0, 2, 3);
+            let ok13 = faces_out(1, 2, 3) && faces_out(1, 3, 0);
             let d02 = (self.verts[fv[0]] - self.verts[fv[2]]).len_sq();
             let d13 = (self.verts[fv[1]] - self.verts[fv[3]]).len_sq();
-            if d02 <= d13 {
+            let use02 = match (ok02, ok13) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => d02 <= d13,
+            };
+            if use02 {
                 out.push([fv[0], fv[1], fv[2]]);
                 out.push([fv[0], fv[2], fv[3]]);
             } else {
