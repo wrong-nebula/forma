@@ -27,6 +27,7 @@ pub mod remesh;
 pub mod render;
 pub mod scene;
 pub mod selector;
+mod sort;
 pub mod spatial;
 pub mod step_brep;
 pub mod units;

@@ -1458,7 +1458,9 @@ fn unfold_coplanar_slivers(mesh: &mut PolyMesh) {
                 edge_inc.push(((lo << 32) | hi, fi as u32, ei as u8));
             }
         }
-        edge_inc.sort_unstable();
+        // Entries are pushed in ascending (fi, ei) order, so a stable sort by edge key alone
+        // reproduces the full lexicographic tuple order.
+        crate::sort::radix_sort_by_key(&mut edge_inc, |e| e.0);
         let has_edge = |u: usize, v: usize| -> bool {
             let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
             let ek = (lo << 32) | hi;
@@ -1783,7 +1785,7 @@ fn count_bad_edges(mesh: &PolyMesh) -> usize {
             }
         }
     }
-    edges.sort_unstable();
+    crate::sort::radix_sort_u64(&mut edges);
     let mut bad = 0usize;
     let mut i = 0;
     let m = edges.len();
@@ -1879,7 +1881,7 @@ fn collect_bad_edges_and_verts(mesh: &PolyMesh) -> (Vec<u64>, Vec<usize>, Vec<bo
             }
         }
     }
-    edges.sort_unstable();
+    crate::sort::radix_sort_u64(&mut edges);
     let mut bad_edges: Vec<u64> = Vec::new();
     let mut bad_verts: Vec<usize> = Vec::new();
     let mut bad_mask = vec![false; mesh.verts.len()];
@@ -2502,7 +2504,8 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
                 }
             }
         }
-        edge_inc.sort_unstable();
+        // Pushed in ascending face order: stable sort by edge key == full tuple sort.
+        crate::sort::radix_sort_by_key(&mut edge_inc, |e| e.0);
         let mut counts: Vec<(u64, u32, usize, usize)> = Vec::with_capacity(edge_inc.len() / 2 + 1);
         let mut i = 0;
         while i < edge_inc.len() {
@@ -2681,7 +2684,7 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
             }
         }
     }
-    half_edges.sort_unstable();
+    crate::sort::radix_sort_u64(&mut half_edges);
     let mut bad = 0usize;
     let mut i = 0;
     let m = half_edges.len();
@@ -3175,8 +3178,10 @@ fn apply_disjoint_group(
 }
 
 /// Batch boolean of `a` with multiple tool meshes.
-/// Pairwise-disjoint tools are chunked (up to 4 tools / 256 faces per pass) into fast BVH boolean
-/// passes with automatic binary-split fallback on any grazing seam, while overlapping tools run sequentially.
+/// Pairwise-disjoint tools are chunked into fast BVH boolean passes (up to 4 tools / 256 faces per
+/// pass, or 64 tools / 16384 faces once the target has 4096+ faces) with automatic binary-split
+/// fallback on any grazing seam, while overlapping tools run sequentially. A result built with
+/// wide passes that is not watertight or self-intersects is discarded and rebuilt with 4-tool passes.
 pub fn boolean_batch(
     a: &PolyMesh,
     tools: &[PolyMesh],
@@ -3197,30 +3202,76 @@ pub fn boolean_batch(
         }
         return Ok(acc);
     }
+    if let Some((res, used_wide)) = run_disjoint_batches(a, tools, op, b_name, op_id, true)? {
+        if !used_wide || batch_result_is_sound(&res) {
+            return Ok(res);
+        }
+    }
+    // Wide passes re-triangulate the target differently from 4-tool passes, and on some layouts
+    // (closely spaced or touching cutters) a later pass then leaves a defect that the bad-edge
+    // count cannot see (non-manifold vertex, crossing faces). Fall back to the narrow passes,
+    // which reproduce the pre-wide-batch result exactly.
+    run_disjoint_batches(a, tools, op, b_name, op_id, false)?
+        .map(|(m, _)| m)
+        .ok_or_else(|| "boolean batch: narrow passes aborted".to_string())
+}
+
+/// Watertight and free of self-intersections (what `--strict` checks after a boolean).
+/// An unverifiable self-intersection check counts as unsound.
+fn batch_result_is_sound(mesh: &PolyMesh) -> bool {
+    crate::invariants::MeshInvariants::compute(mesh).watertight
+        && matches!(check_self_intersections(mesh, SELF_INTERSECTION_BUDGET), OverlapCheck::Clear)
+}
+
+/// Apply `tools` to `a` in pairwise-disjoint groups. With `allow_wide`, groups on large targets
+/// may hold up to 64 tools; returns the result and whether any group used the wide limits, or
+/// `None` as soon as a wide group fails its first combined pass (the caller then starts over with
+/// narrow groups instead of paying for binary splits of a wide group). Never `None` without
+/// `allow_wide`.
+fn run_disjoint_batches(
+    a: &PolyMesh,
+    tools: &[PolyMesh],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+    allow_wide: bool,
+) -> Result<Option<(PolyMesh, bool)>, String> {
     // Partition tools into bounded pairwise-disjoint batches (keeps 4-hole flanges in 1 pass
     // while preventing 8-20+ hole rows from shattering 2 giant plate triangles with 500+ planes).
     const MAX_BATCH_TOOLS: usize = 4;
     const MAX_BATCH_FACES: usize = 256;
+    // Every pass re-runs weld/T-junction/sliver cleanup over the whole target, so on a large
+    // target (a 500-hole perforated plate) 4-tool passes make the batch quadratic in the hole
+    // count. Once the target is big enough for that cleanup to dominate, take wider batches.
+    const LARGE_TARGET_FACES: usize = 4096;
+    const LARGE_BATCH_TOOLS: usize = 64;
+    const LARGE_BATCH_FACES: usize = 16_384;
     let target_scale = a.aabb().size().len().max(1e-6);
     let disj_eps = (1e-4_f64).min(1e-4 * target_scale);
     let bbs: Vec<Aabb> = tools.iter().map(|t| t.aabb()).collect();
     let mut used = vec![false; tools.len()];
     let mut acc = a.clone();
+    let mut used_wide = false;
     for i in 0..tools.len() {
         if used[i] {
             continue;
         }
         used[i] = true;
+        let (max_tools, max_faces) = if allow_wide && acc.faces.len() >= LARGE_TARGET_FACES {
+            (LARGE_BATCH_TOOLS, LARGE_BATCH_FACES)
+        } else {
+            (MAX_BATCH_TOOLS, MAX_BATCH_FACES)
+        };
         let mut group: Vec<&PolyMesh> = vec![&tools[i]];
         let mut group_faces = tools[i].faces.len();
         let mut batch_bbs = vec![bbs[i]];
         let mut group_bb = bbs[i];
         let mut min_tool_dim = bbs[i].size().len();
         for j in (i + 1)..tools.len() {
-            if used[j] || group.len() >= MAX_BATCH_TOOLS {
+            if used[j] || group.len() >= max_tools {
                 continue;
             }
-            if group_faces + tools[j].faces.len() > MAX_BATCH_FACES {
+            if group_faces + tools[j].faces.len() > max_faces {
                 continue;
             }
             if !batch_bbs.iter().any(|bb| bb.overlaps(&bbs[j], disj_eps)) {
@@ -3240,9 +3291,21 @@ pub fn boolean_batch(
                 used[j] = true;
             }
         }
-        acc = apply_disjoint_group(&acc, &group, op, b_name, op_id)?;
+        if group.len() > MAX_BATCH_TOOLS || group_faces > MAX_BATCH_FACES {
+            used_wide = true;
+            let mut merged = group[0].clone();
+            for t in &group[1..] {
+                merged.append_mesh(t);
+            }
+            match boolean_op(&acc, &merged, op, b_name, op_id) {
+                Ok(cand) if count_bad_or_unoriented_edges(&cand) == 0 && !cand.faces.is_empty() => acc = cand,
+                _ => return Ok(None),
+            }
+        } else {
+            acc = apply_disjoint_group(&acc, &group, op, b_name, op_id)?;
+        }
     }
-    Ok(acc)
+    Ok(Some((acc, used_wide)))
 }
 
 #[inline]
