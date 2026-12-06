@@ -186,7 +186,9 @@ fn main() {
             };
             let path = PathBuf::from(&path_str);
             let t0 = std::time::Instant::now();
-            match forma_core::import::import_mesh_with_opts(&path, yup) {
+            let mut scene = Scene::new();
+            scene.unit = unit;
+            match scene.load_asset_mesh_with_opts(&path_str, yup) {
                 Ok(mesh) => {
                     let inv = MeshInvariants::compute(&mesh);
                     let feats = forma_core::features::extract_features(&mesh);
