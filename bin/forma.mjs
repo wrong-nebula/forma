@@ -5,10 +5,11 @@
  */
 
 import { readFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname } from "node:path";
 import { loadForma } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { MAX_IMPORT_BYTES, preloadLocalAssets } from "./local-assets.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -22,6 +23,7 @@ function printHelp() {
       `  forma-3d lint [--unit UNIT] [--strict|--no-strict] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n` +
       `  forma-3d render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
+      `  forma-3d inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n` +
       `  forma-3d spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d version | --version | -V\n\n` +
@@ -48,9 +50,40 @@ function printHelp() {
   );
 }
 
+class UsageError extends Error {
+  constructor(msg) {
+    super(msg);
+    this.exitCode = 2;
+  }
+}
+
 function usageErr(msg) {
-  process.stderr.write(`ERR: ${msg}\n`);
-  process.exit(2);
+  throw new UsageError(msg);
+}
+
+const VALID_UNITS = new Set([
+  "m", "meter", "meters", "metre", "metres",
+  "mm", "millimeter", "millimeters", "millimetre", "millimetres",
+  "cm", "centimeter", "centimeters", "centimetre", "centimetres",
+  "um", "micron", "microns", "micrometer", "micrometers", "micrometre", "micrometres",
+  "in", "inch", "inches",
+  "ft", "foot", "feet",
+]);
+
+function validateUnit(raw) {
+  const norm = String(raw).trim().toLowerCase();
+  if (!VALID_UNITS.has(norm)) {
+    usageErr(`unknown unit '${raw}' (valid: m, cm, mm, um, in, ft)`);
+  }
+  return raw;
+}
+
+async function writeFileEnsuringParent(filePath, data) {
+  const parent = dirname(filePath);
+  if (parent && parent !== ".") {
+    await mkdir(parent, { recursive: true });
+  }
+  await writeFile(filePath, data);
 }
 
 function requireVal(args, i, flag, hint) {
@@ -117,6 +150,59 @@ async function main() {
     }
   }
 
+  if (cmd === "inspect") {
+    let unit = "m";
+    let asJson = false;
+    let yup = undefined;
+    let meshFile = null;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === "--unit" || a === "-u") {
+        unit = validateUnit(requireVal(args, i++, a, "value (m|cm|mm|um|in|ft)"));
+      } else if (a === "--json") {
+        asJson = true;
+      } else if (a === "--yup") {
+        yup = true;
+      } else if (a === "--no-yup") {
+        yup = false;
+      } else if (a.startsWith("-")) {
+        usageErr(`unknown flag '${a}' for 'forma-3d inspect'. Run 'forma-3d --help'.`);
+      } else if (meshFile === null) {
+        meshFile = a;
+      } else {
+        usageErr(`unexpected extra argument '${a}' for 'forma-3d inspect'`);
+      }
+    }
+    if (meshFile === null) {
+      usageErr("'forma-3d inspect' requires a mesh file (.glb, .obj, or .stl)");
+    }
+    try {
+      const st = await stat(meshFile);
+      if (st.size > MAX_IMPORT_BYTES) {
+        throw new Error(`read ${meshFile}: file exceeds max size (${MAX_IMPORT_BYTES} bytes)`);
+      }
+      const bytes = await readFile(meshFile);
+      const ext = extname(meshFile).replace(/^\./, "");
+      const fileBase = basename(meshFile);
+      const stem = ext ? fileBase.slice(0, fileBase.length - ext.length - 1) : fileBase;
+      const rep = engine.inspectBytes(bytes, { ext, name: stem || "mesh", unit, yup });
+      if (asJson) {
+        process.stdout.write(JSON.stringify(rep) + "\n");
+      } else {
+        process.stdout.write((rep.text ?? "") + "\n");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (asJson) {
+        process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
+      } else {
+        process.stderr.write(`ERR: ${msg}\n`);
+      }
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (cmd !== "eval" && cmd !== "lint" && cmd !== "render" && cmd !== "draw") {
     usageErr(`unknown subcommand '${cmd}'. Run 'forma-3d --help'.`);
   }
@@ -141,7 +227,7 @@ async function main() {
     if (a === "--dialect" || a === "-d") {
       dialect = requireVal(args, i++, a, "value (pipe|compact)");
     } else if (a === "--unit" || a === "-u") {
-      unit = requireVal(args, i++, a, "value (m|cm|mm|um|in|ft)");
+      unit = validateUnit(requireVal(args, i++, a, "value (m|cm|mm|um|in|ft)"));
     } else if (a === "--out" || a === "-o") {
       const p = requireVal(args, i++, a, "output path");
       if (cmd === "render") renderPath = p;
@@ -191,18 +277,10 @@ async function main() {
   const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
   const session = engine.createSession();
   try {
-    if (unit !== null) {
-      try {
-        session.setUnit(unit);
-      } catch (err) {
-        usageErr(err instanceof Error ? err.message : String(err));
-      }
-    }
-    const obs = session.eval(src, { dialect, strict });
+    await preloadLocalAssets(session, src);
+    const obs = session.eval(src, { dialect, strict, ...(unit !== null ? { unit } : {}) });
 
-    const partCount = Object.keys(obs.parts ?? {}).length;
-    const instMatch = /\binsts=(\d+)/.exec(obs.text ?? "");
-    const totalObjs = partCount + (instMatch ? Number.parseInt(instMatch[1], 10) : 0);
+    const totalObjs = Number(session.syncStatus().parts ?? 0);
     const wroteAny = Boolean(outPath || renderPath || drawPath);
     if (!exportScene && wroteAny && totalObjs > 1) {
       process.stderr.write(
@@ -216,23 +294,23 @@ async function main() {
         if (ext === "blend") {
           await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), outPath);
         } else {
-          await writeFile(outPath, session.exportSceneBytes(ext));
+          await writeFileEnsuringParent(outPath, session.exportSceneBytes(ext));
         }
       } else if (ext === "blend") {
         await writeBlendFromGlbBytes(session.exportBytes("glb"), outPath);
       } else {
-        await writeFile(outPath, session.exportBytes(ext));
+        await writeFileEnsuringParent(outPath, session.exportBytes(ext));
       }
     }
     if (renderPath) {
       const pngBytes = exportScene
         ? session.exportScenePngBytes(renderSize, renderView)
         : session.exportBytes("png", { size: renderSize, view: renderView });
-      await writeFile(renderPath, pngBytes);
+      await writeFileEnsuringParent(renderPath, pngBytes);
     }
     if (drawPath) {
       const svgData = exportScene ? session.exportSceneSvg() : session.exportBytes("svg");
-      await writeFile(drawPath, svgData);
+      await writeFileEnsuringParent(drawPath, svgData);
     }
 
     const lintRep = critique ? session.lint({ includeRawBox }) : null;
@@ -252,7 +330,8 @@ async function main() {
       }
     }
     if (strict && !obs.ok) {
-      process.exit(3);
+      process.exitCode = 3;
+      return;
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -262,9 +341,11 @@ async function main() {
       process.stderr.write(`ERR: ${msg}\n`);
     }
     if (strict && msg.includes("invariant violation on '")) {
-      process.exit(3);
+      process.exitCode = 3;
+      return;
     }
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   } finally {
     session.free();
   }
@@ -272,5 +353,5 @@ async function main() {
 
 main().catch((err) => {
   process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+  process.exitCode = err instanceof UsageError ? err.exitCode : 1;
 });

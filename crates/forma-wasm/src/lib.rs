@@ -376,7 +376,7 @@ pub extern "C" fn forma_session_sync_status(id: u32) -> u32 {
             "rev": scene.revision(),
             "stale_render": scene.is_stale_since_render(),
             "stale_export": scene.is_stale_since_export(),
-            "parts": scene.part_names().len(),
+            "parts": scene.part_names().len() + scene.total_instance_count(),
             "last_part": scene.last_part_name(),
             "text": scene.sync_status(false).unwrap_or_default(),
         })
@@ -444,8 +444,9 @@ pub unsafe extern "C" fn forma_session_tx(
             "checkpoint" => {
                 scene.checkpoint(&tag);
                 Ok(format!(
-                    "OK checkpoint '{tag}' saved (parts={})",
-                    scene.part_names().len()
+                    "OK checkpoint '{tag}' saved (parts={}, rev=r{})",
+                    scene.part_names().len(),
+                    scene.revision()
                 ))
             }
             "rollback" => scene
@@ -627,7 +628,7 @@ pub unsafe extern "C" fn forma_session_export_png_view(
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
@@ -636,7 +637,10 @@ pub unsafe extern "C" fn forma_session_export_png_view(
         };
         let sz = if size == 0 { 512 } else { size as usize };
         match forma_core::render::render_view_png_bytes(&mesh, sz, &view) {
-            Ok(bytes) => s.set_ok_bytes(bytes),
+            Ok(bytes) => {
+                scene.mark_rendered();
+                s.set_ok_bytes(bytes)
+            }
             Err(e) => s.set_err(e),
         }
     })
@@ -730,12 +734,15 @@ pub unsafe extern "C" fn forma_session_export_scene_png_view(
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let sz = if size == 0 { 512 } else { size as usize };
         match scene.render_preview_scene_view_bytes(sz, &view) {
-            Ok(bytes) => s.set_ok_bytes(bytes),
+            Ok(bytes) => {
+                scene.mark_rendered();
+                s.set_ok_bytes(bytes)
+            }
             Err(e) => s.set_err(e.to_string()),
         }
     })
@@ -789,6 +796,132 @@ pub unsafe extern "C" fn forma_session_invariants(
         let payload = serde_json::to_string(&inv)
             .unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string());
         s.set_ok_str(payload)
+    })
+}
+
+/// Export GLB bytes for a single part or the full scene without calling `scene.mark_exported()`.
+/// Used by external bridges (such as `.blend`) that must only mark exported after downstream writes succeed.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn forma_session_export_glb_unmarked(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    is_scene: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let res = if is_scene != 0 {
+            scene.export_scene_glb_bytes(true)
+        } else {
+            scene.export_part_glb_bytes(part_opt.as_deref())
+        };
+        match res {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}
+
+/// Mark the current session revision as exported after an external export bridge succeeds.
+#[no_mangle]
+pub extern "C" fn forma_session_mark_exported(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.mark_exported();
+        s.set_ok_str("OK")
+    })
+}
+
+/// Inspect raw mesh bytes (`.glb`, `.obj`, `.stl`) and return JSON `{ ok, elapsed_ms, part, unit, invariants, features, text }`.
+/// `yup_mode`: 0 = auto, 1 = force Y-up (`true`), 2 = keep Z-up (`false`).
+///
+/// # Safety
+///
+/// When non-zero, `data_ptr`/`data_len`, `ext_ptr`/`ext_len`, `name_ptr`/`name_len`, and
+/// `unit_ptr`/`unit_len` must be valid for reads of their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn forma_inspect_bytes(
+    data_ptr: *const u8,
+    data_len: usize,
+    ext_ptr: *const u8,
+    ext_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    unit_ptr: *const u8,
+    unit_len: usize,
+    yup_mode: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `data_ptr`/`data_len`.
+    let bytes = match unsafe { read_bytes(data_ptr, data_len) } {
+        Ok(b) => b,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for `ext_ptr`/`ext_len`.
+    let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for `name_ptr`/`name_len`.
+    let name = match unsafe { read_utf8(name_ptr, name_len) } {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        Ok(_) => "mesh".to_string(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    // SAFETY: Caller upholds the `# Safety` contract for `unit_ptr`/`unit_len`.
+    let unit = match unsafe { read_utf8(unit_ptr, unit_len) } {
+        Ok(s) if !s.trim().is_empty() => match forma_core::Unit::parse(&s) {
+            Ok(u) => u,
+            Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+        },
+        Ok(_) => forma_core::Unit::default(),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let yup = match yup_mode {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        match forma_core::import::import_mesh_bytes_with_opts(&bytes, &ext, yup) {
+            Ok(mesh) => {
+                let inv = MeshInvariants::compute(&mesh);
+                let feats = forma_core::features::extract_features(&mesh);
+                let text = format!(
+                    "OK [0.00ms]\n{}\n{}",
+                    inv.summary_line(&name),
+                    feats.summary(&name, unit)
+                );
+                let payload = json!({
+                    "ok": true,
+                    "elapsed_ms": 0.0,
+                    "part": name,
+                    "unit": unit.symbol(),
+                    "invariants": inv,
+                    "features": feats,
+                    "text": text,
+                })
+                .to_string();
+                s.set_ok_str(payload)
+            }
+            Err(e) => s.set_err(e),
+        }
     })
 }
 
@@ -848,5 +981,96 @@ mod tests {
         assert_eq!(unsafe { read_utf8(std::ptr::null(), 0) }.unwrap(), "");
         // SAFETY: Zero length never dereferences the pointer.
         assert!(unsafe { read_bytes(std::ptr::null(), 0) }.unwrap().is_empty());
+    }
+
+    #[test]
+    fn wasm_png_view_marks_rendered_tx_rev_and_unmarked_glb() {
+        let id = forma_session_new();
+        let code = b"base = box(2, 2, 2)\nbolt = cyl(0.2, 1)\ninst(bolt, at=[(3, 0, 0), (5, 0, 0)])";
+        // SAFETY: `code` is a valid readable slice for the duration of the call.
+        unsafe { forma_session_eval(id, code.as_ptr(), code.len(), 0, 1) };
+        assert_eq!(forma_result_is_err(), 0);
+
+        forma_session_sync_status(id);
+        let sync_ptr = forma_result_ptr();
+        let sync_len = forma_result_len() as usize;
+        // SAFETY: `forma_result_ptr` is valid for `forma_result_len` bytes until the next state mutation.
+        let sync_json: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(sync_ptr, sync_len)
+        })
+        .expect("valid sync json");
+        assert_eq!(sync_json["parts"], json!(4));
+
+        let ckpt = b"checkpoint";
+        let tag = b"v1";
+        // SAFETY: `ckpt` and `tag` are valid readable slices.
+        unsafe { forma_session_tx(id, ckpt.as_ptr(), ckpt.len(), tag.as_ptr(), tag.len()) };
+        assert_eq!(forma_result_is_err(), 0);
+        // SAFETY: `forma_result_ptr` is valid for `forma_result_len` bytes.
+        let tx_msg = std::str::from_utf8(unsafe {
+            std::slice::from_raw_parts(forma_result_ptr(), forma_result_len() as usize)
+        })
+        .expect("utf8 tx message");
+        assert!(tx_msg.contains(", rev=r1)"), "{tx_msg}");
+
+        let view = b"iso";
+        // SAFETY: `view` is a valid readable slice.
+        unsafe {
+            forma_session_export_png_view(id, std::ptr::null(), 0, view.as_ptr(), view.len(), 128)
+        };
+        assert_eq!(forma_result_is_err(), 0);
+        forma_session_sync_status(id);
+        // SAFETY: `forma_result_ptr` is valid for `forma_result_len` bytes.
+        let after_part_png: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(forma_result_ptr(), forma_result_len() as usize)
+        })
+        .expect("valid sync json");
+        assert!(
+            after_part_png["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("render=r1(ok)")),
+            "{after_part_png}"
+        );
+
+        let code2 = b"base = base | move(0, 0, 1)";
+        // SAFETY: `code2` is a valid readable slice.
+        unsafe { forma_session_eval(id, code2.as_ptr(), code2.len(), 0, 1) };
+        assert_eq!(forma_result_is_err(), 0);
+        // SAFETY: `view` is a valid readable slice.
+        unsafe { forma_session_export_scene_png_view(id, view.as_ptr(), view.len(), 128) };
+        assert_eq!(forma_result_is_err(), 0);
+        // SAFETY: empty part ptr with length 0 is valid; tests unmarked GLB export.
+        unsafe { forma_session_export_glb_unmarked(id, std::ptr::null(), 0, 1) };
+        assert_eq!(forma_result_is_err(), 0);
+
+        forma_session_sync_status(id);
+        // SAFETY: `forma_result_ptr` is valid for `forma_result_len` bytes.
+        let after_scene_png: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(forma_result_ptr(), forma_result_len() as usize)
+        })
+        .expect("valid sync json");
+        assert!(
+            after_scene_png["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("render=r2(ok) export=none")),
+            "{after_scene_png}"
+        );
+
+        forma_session_mark_exported(id);
+        assert_eq!(forma_result_is_err(), 0);
+        forma_session_sync_status(id);
+        // SAFETY: `forma_result_ptr` is valid for `forma_result_len` bytes.
+        let after_mark: serde_json::Value = serde_json::from_slice(unsafe {
+            std::slice::from_raw_parts(forma_result_ptr(), forma_result_len() as usize)
+        })
+        .expect("valid sync json");
+        assert!(
+            after_mark["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("export=r2(ok)")),
+            "{after_mark}"
+        );
+
+        forma_session_free(id);
     }
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -313,7 +313,43 @@ section(flange, 0.0)
   const topViewBytes = await renderPng(twoPartCode, 128, { scene: true, view: "top", strict: true });
   assert.equal(topViewBytes[0], 0x89);
   assert.equal(topViewBytes[1], 0x50);
-  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
+
+  // Track 1 CLI parity: nested parent dir creation, inspect subcommand, CRLF backslash continuation, and preloadLocalAssets (# comment ignored)
+  const nestedDirOut = join(tmp, "deep", "sub", "crlf.glb");
+  const nestedDirPng = join(tmp, "deep", "img", "crlf.png");
+  const nestedDirSvg = join(tmp, "deep", "svg", "crlf.svg");
+  const crlfScript =
+    `# load("nonexistent_commented.glb")\r\n` +
+    `part = box(2, 2, 1) \\\r\n  | bevel(vertical, 0.2)\r\n`;
+  const crlfOut = execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--out", nestedDirOut, "--render", nestedDirPng, "--draw", nestedDirSvg],
+    { input: crlfScript, encoding: "utf-8" }
+  );
+  assert.ok(crlfOut.includes("WT=ok") && crlfOut.includes("NM=0"), crlfOut);
+  assert.ok(statSync(nestedDirOut).size > 200 && statSync(nestedDirPng).size > 500 && statSync(nestedDirSvg).size > 200);
+
+  // forma-3d inspect parity (text + --json --unit mm) and preloadLocalAssets with load_scene
+  const inspectText = execFileSync(process.execPath, [cli, "inspect", nestedDirOut], { encoding: "utf-8" });
+  assert.ok(inspectText.includes("- crlf:") && inspectText.includes("features(crlf):"), inspectText);
+  const inspectJson = JSON.parse(
+    execFileSync(process.execPath, [cli, "inspect", "--unit", "mm", "--json", nestedDirOut], { encoding: "utf-8" })
+  );
+  assert.equal(inspectJson.ok, true);
+  assert.equal(inspectJson.unit, "mm");
+  assert.equal(inspectJson.part, "crlf");
+  assert.equal(typeof inspectJson.invariants.non_manifold_verts, "number");
+
+  const preloadOut = execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict"],
+    {
+      input: `# load("does_not_exist_in_comment.glb")\nload_scene(${JSON.stringify(cliGlb)})\n`,
+      encoding: "utf-8",
+    }
+  );
+  assert.ok(preloadOut.includes("WT=ok") && preloadOut.includes("NM=0"), preloadOut);
+  console.log("PASS 3/5: CLI bin/forma.mjs (eval --strict, --unit mm, --scene, --view, inspect, preload, exit codes, .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103)
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
@@ -445,6 +481,71 @@ section(flange, 0.0)
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
+
+  // Verify failed .blend export does NOT falsely clear stale_export, insts count in parts=, and clamped PNG size
+  const blendFailPath = join(tmp, "fail.blend");
+  const clampPngPath = join(tmp, "clamped-size.png");
+  const mcpBlendReqs = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(1,1,1)\ninst(p, at=[(3,0,0),(6,0,0)])" } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: join(tmp, "ok.glb") } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(2,1,1)" } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: blendFailPath } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: clampPngPath, scene: true, size: 64, view: "iso" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: clampPngPath, scene: true, size: -1, view: "iso" } } },
+  ];
+  const blendLog = join(tmp, "mcp-blend.jsonl");
+  const blendResps = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", blendLog], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, BLENDER_BIN: "nonexistent-blender-binary-for-test" },
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`MCP blend test exited ${code}: ${err}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    child.stdin.write(mcpBlendReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  assert.equal(blendResps[2].result.isError, false);
+  assert.ok(blendResps[2].result.content[0].text.includes("parts=3"), blendResps[2].result.content[0].text);
+  assert.equal(blendResps[4].result.isError, true);
+  assert.equal(blendResps[5].result.isError, false);
+  assert.ok(blendResps[5].result.content[0].text.includes("128x128 scene iso preview") && blendResps[5].result.content[0].text.includes("parts=3"), blendResps[5].result.content[0].text);
+  assert.ok(blendResps[6].result.content[0].text.includes("512x512 scene iso preview"), blendResps[6].result.content[0].text);
+  const blendJournal = readFileSync(blendLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(blendJournal[3].stale_export, true, "failed .blend export must leave stale_export=true");
+
+  // Verify local-assets.mjs canonicalizes deepest existing ancestor (works via symlinked/junction path) and blocks '..' escape
+  const { preloadLocalAssets } = await import("../bin/local-assets.mjs");
+  const realImportDir = join(tmp, "real-import");
+  const linkedImportDir = join(tmp, "linked-import");
+  mkdirSync(realImportDir, { recursive: true });
+  writeFileSync(join(realImportDir, "cube.stl"), await exportMesh("p = box(1,1,1)", "stl"));
+  writeFileSync(join(tmp, "outside.stl"), await exportMesh("p = box(2,2,2)", "stl"));
+  symlinkSync(realImportDir, linkedImportDir, process.platform === "win32" ? "junction" : "dir");
+  const formaEng = await loadForma();
+  const assetSess = formaEng.createSession();
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(linkedImportDir);
+    await preloadLocalAssets(assetSess, 'p = load("cube.stl")', { importDir: realImportDir });
+    const loadedObs = assetSess.eval('p = load("cube.stl")');
+    assert.ok(loadedObs.text.includes("WT=ok"), loadedObs.text);
+    await assert.rejects(
+      () => preloadLocalAssets(assetSess, 'p = load("../outside.stl")', { importDir: realImportDir }),
+      /escapes allowed directory/
+    );
+  } finally {
+    process.chdir(prevCwd);
+    assetSess.free();
+  }
+
   console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
