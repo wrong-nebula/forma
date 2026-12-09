@@ -1008,3 +1008,58 @@ fn issue_281_gear_shell_top_tear() {
         }
     }
 }
+
+#[test]
+fn issue_398_loft_preserves_profile_corners() {
+    use sculta_core::ops::bevel_edges;
+    use sculta_core::primitives::{make_extrude_2d, make_loft};
+    use sculta_core::selector::EdgeSelector;
+
+    let tray = vec![
+        (0.0, 0.0),
+        (40.0, 0.0),
+        (40.0, 47.6),
+        (38.2, 47.6),
+        (38.2, 15.0),
+        (2.0, 4.0),
+        (2.0, 8.0),
+        (0.0, 8.0),
+    ];
+    let ref_ext = make_extrude_2d(&tray, 0.0, 10.0, 1).unwrap();
+    let lofted = make_loft(&[(0.0, tray.clone()), (10.0, tray)], 24, 2).unwrap();
+
+    let inv_ref = MeshInvariants::compute(&ref_ext);
+    let inv_loft = MeshInvariants::compute(&lofted);
+    assert!(inv_loft.watertight && inv_loft.non_manifold_edges == 0 && inv_loft.boundary_edges == 0);
+    assert!(
+        (inv_loft.volume - inv_ref.volume).abs() < 1e-6,
+        "loft vol {} must match extrude2d vol {}",
+        inv_loft.volume,
+        inv_ref.volume
+    );
+    assert!((inv_loft.bbox_max[0] - 40.0).abs() < 1e-9 && (inv_loft.bbox_max[1] - 47.6).abs() < 1e-9);
+    assert_eq!(lofted.verts.len(), 16);
+    assert_eq!(lofted.faces.len(), 10);
+
+    // Subsequent sharp multi-segment bevel must succeed without short corner resampling slivers.
+    let beveled = bevel_edges(&lofted, &EdgeSelector::Sharp { min_deg: 30.0 }, 0.22, 3, 3).unwrap();
+    let binv = MeshInvariants::compute(&beveled);
+    assert!(binv.watertight && binv.non_manifold_edges == 0 && binv.boundary_edges == 0, "{binv:?}");
+
+    // Mixed section counts (4-pt square -> 8-pt octagon, segs=24) must also keep exact input corners.
+    let sq = vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
+    let mut oct = Vec::with_capacity(8);
+    for i in 0..8 {
+        let a = (i as f64) * std::f64::consts::FRAC_PI_4;
+        oct.push((8.0 * a.cos(), 8.0 * a.sin()));
+    }
+    let mixed = make_loft(&[(0.0, sq.clone()), (5.0, oct.clone())], 24, 4).unwrap();
+    let minv = MeshInvariants::compute(&mixed);
+    assert!(minv.watertight && minv.non_manifold_edges == 0 && minv.boundary_edges == 0);
+    for &(x, y) in &sq {
+        assert!(mixed.verts.iter().any(|v| (v.x - x).abs() < 1e-9 && (v.y - y).abs() < 1e-9 && v.z.abs() < 1e-9));
+    }
+    for &(x, y) in &oct {
+        assert!(mixed.verts.iter().any(|v| (v.x - x).abs() < 1e-9 && (v.y - y).abs() < 1e-9 && (v.z - 5.0).abs() < 1e-9));
+    }
+}

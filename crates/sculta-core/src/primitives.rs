@@ -767,9 +767,9 @@ pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) ->
     Ok(m)
 }
 
-/// Resample a closed 2D CCW polygon uniformly by perimeter arc-length to `n` vertices,
-/// phase-aligned so vertex 0 sits closest to angle 0 (+X from centroid) to prevent loft twist.
-fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)>, String> {
+/// Validate finite 2D polygon vertices, ensure nonzero perimeter, and orient CCW while
+/// preserving vertex 0 at index 0.
+fn normalize_ccw_ring_2d(pts_raw: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
     if pts_raw.len() < 3 {
         return Err("loft profile requires at least 3 2D points".into());
     }
@@ -778,9 +778,8 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
             return Err("loft profile contains non-finite coordinates".into());
         }
     }
-    // Ensure CCW winding while keeping pts_raw[0] at index 0
-    let mut area2 = 0.0;
     let m = pts_raw.len();
+    let mut area2 = 0.0;
     for i in 0..m {
         let (x0, y0) = pts_raw[i];
         let (x1, y1) = pts_raw[(i + 1) % m];
@@ -793,17 +792,68 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
     } else {
         pts_raw.to_vec()
     };
-    let mut cum = Vec::with_capacity(m + 1);
-    let mut total = 0.0f64;
-    cum.push(total);
-    for i in 0..m {
-        let a = pts[i];
-        let b = pts[(i + 1) % m];
-        total += (b.0 - a.0).hypot(b.1 - a.1);
-        cum.push(total);
-    }
+    let total: f64 = (0..m)
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            (b.0 - a.0).hypot(b.1 - a.1)
+        })
+        .sum();
     if total < 1e-9 {
         return Err("loft profile has zero perimeter".into());
+    }
+    Ok(pts)
+}
+
+/// Resample a closed 2D CCW polygon to `n` vertices. When `pts_raw.len() <= n`, preserves every
+/// original corner vertex exactly by subdividing edges proportionally to length; otherwise
+/// resamples uniformly by perimeter arc-length.
+fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)>, String> {
+    let pts = normalize_ccw_ring_2d(pts_raw)?;
+    let m = pts.len();
+    if m == n {
+        return Ok(pts);
+    }
+    let seg_lens: Vec<f64> = (0..m)
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            (b.0 - a.0).hypot(b.1 - a.1)
+        })
+        .collect();
+    if m < n {
+        let mut counts = vec![1usize; m];
+        for _ in m..n {
+            let mut best_i = 0usize;
+            let mut best_step = -1.0f64;
+            for i in 0..m {
+                let step = seg_lens[i] / (counts[i] as f64);
+                if step > best_step {
+                    best_step = step;
+                    best_i = i;
+                }
+            }
+            counts[best_i] += 1;
+        }
+        let mut sampled = Vec::with_capacity(n);
+        for i in 0..m {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            let c = counts[i];
+            for k in 0..c {
+                let t = (k as f64) / (c as f64);
+                sampled.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        return Ok(sampled);
+    }
+    let total: f64 = seg_lens.iter().sum();
+    let mut cum = Vec::with_capacity(m + 1);
+    let mut acc = 0.0f64;
+    cum.push(acc);
+    for &len in &seg_lens {
+        acc += len;
+        cum.push(acc);
     }
     let mut sampled = Vec::with_capacity(n);
     let mut seg = 0usize;
@@ -900,16 +950,25 @@ pub fn make_loft_ext(
         ));
     }
 
+    let same_count = {
+        let n0 = ordered[0].1.len();
+        n0 >= 3 && ordered.iter().skip(1).all(|(_, prof)| prof.len() == n0)
+    };
     let mut rings_2d: Vec<(f64, Vec<(f64, f64)>)> = Vec::with_capacity(ordered.len());
     for (z, prof) in &ordered {
-        let mut resampled = resample_closed_2d(prof, segs)?;
+        let mut ring = if same_count {
+            normalize_ccw_ring_2d(prof)?
+        } else {
+            resample_closed_2d(prof, segs)?
+        };
         if align {
             if let Some((_, prev)) = rings_2d.last() {
-                align_ring_to_prev(prev, &mut resampled);
+                align_ring_to_prev(prev, &mut ring);
             }
         }
-        rings_2d.push((*z, resampled));
+        rings_2d.push((*z, ring));
     }
+    let ring_segs = rings_2d[0].1.len();
 
     if thickness > 1e-9 {
         let n_rings = rings_2d.len();
@@ -919,10 +978,10 @@ pub fn make_loft_ext(
             .collect();
 
         // Accumulate smooth outward vertex normals from all incident outer quads
-        let mut normals = vec![vec![Vec3::ZERO; segs]; n_rings];
+        let mut normals = vec![vec![Vec3::ZERO; ring_segs]; n_rings];
         for s in 0..(n_rings - 1) {
-            for i in 0..segs {
-                let j = (i + 1) % segs;
+            for i in 0..ring_segs {
+                let j = (i + 1) % ring_segs;
                 let p00 = outer_pts[s][i];
                 let p01 = outer_pts[s][j];
                 let p11 = outer_pts[s + 1][j];
@@ -948,11 +1007,11 @@ pub fn make_loft_ext(
                 cx += p.x;
                 cy += p.y;
             }
-            cx /= segs as f64;
-            cy /= segs as f64;
-            let mut o_ring = Vec::with_capacity(segs);
-            let mut i_ring = Vec::with_capacity(segs);
-            for i in 0..segs {
+            cx /= ring_segs as f64;
+            cy /= ring_segs as f64;
+            let mut o_ring = Vec::with_capacity(ring_segs);
+            let mut i_ring = Vec::with_capacity(ring_segs);
+            for i in 0..ring_segs {
                 let p = outer_pts[s][i];
                 let mut n = normals[s][i];
                 if n.len_sq() <= 1e-24 {
@@ -967,8 +1026,8 @@ pub fn make_loft_ext(
         }
 
         for s in 0..(n_rings - 1) {
-            for i in 0..segs {
-                let j = (i + 1) % segs;
+            for i in 0..ring_segs {
+                let j = (i + 1) % ring_segs;
                 m.add_face(
                     smallvec![outer_idx[s][i], outer_idx[s][j], outer_idx[s + 1][j], outer_idx[s + 1][i]],
                     op_id,
@@ -982,8 +1041,8 @@ pub fn make_loft_ext(
             }
         }
         let last = n_rings - 1;
-        for i in 0..segs {
-            let j = (i + 1) % segs;
+        for i in 0..ring_segs {
+            let j = (i + 1) % ring_segs;
             m.add_face(
                 smallvec![outer_idx[0][i], inner_idx[0][i], inner_idx[0][j], outer_idx[0][j]],
                 op_id,
@@ -1002,15 +1061,15 @@ pub fn make_loft_ext(
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(rings_2d.len());
     for (z, resampled) in &rings_2d {
-        let mut ring = Vec::with_capacity(segs);
+        let mut ring = Vec::with_capacity(ring_segs);
         for &(x, y) in resampled {
             ring.push(m.add_vert(Vec3::new(x, y, *z)));
         }
         rings.push(ring);
     }
     for s in 0..(rings.len() - 1) {
-        for i in 0..segs {
-            let j = (i + 1) % segs;
+        for i in 0..ring_segs {
+            let j = (i + 1) % ring_segs;
             m.add_face(
                 smallvec![rings[s][i], rings[s][j], rings[s + 1][j], rings[s + 1][i]],
                 op_id,
