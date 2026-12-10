@@ -5,6 +5,7 @@
 //!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
+//!   sculta rig-audit [--attach ITEM.glb]... [--clips A,B] [--sample-step N | --fps F] [--subbones] [--all-pairs] [--report-disjoint] [--rigid-joints J1,J2] [--render PNG] [--render-clip NAME] [--render-time SEC] [--view VIEW] [--size 512] [--fail-on-hits] [--json] <file.glb>
 //!   sculta spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   sculta version | --version | -V
 
@@ -43,6 +44,7 @@ fn print_help() {
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
+           sculta rig-audit [--attach ITEM.glb]... [--clips A,B] [--sample-step N | --fps F] [--subbones] [--all-pairs] [--contact-tolerance LEN] [--report-disjoint] [--rigid-joints J1,J2] [--yup|--no-yup] [--render PNG] [--render-clip NAME] [--render-time SEC] [--view VIEW] [--size 512] [--fail-on-hits] [--json] <file.glb>\n\
            sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            sculta version | --version | -V\n\
            sculta --help\n\
@@ -247,6 +249,10 @@ fn main() {
                     process::exit(1);
                 }
             }
+            return;
+        }
+        "rig-audit" => {
+            run_rig_audit(&args[1..]);
             return;
         }
         "eval" | "lint" | "render" | "draw" => {}
@@ -652,5 +658,268 @@ fn require_extension(flag: &str, path: &Path, ext: &str) {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());
         process::exit(2);
+    }
+}
+
+fn run_rig_audit(args: &[String]) {
+    let mut opts = sculta_core::RigAuditOptions::default();
+    let mut attach_paths: Vec<PathBuf> = Vec::new();
+    let mut as_json = false;
+    let mut fail_on_hits = false;
+    let mut render_path: Option<PathBuf> = None;
+    let mut render_clip: Option<String> = None;
+    let mut render_time: Option<f64> = None;
+    let mut render_size: usize = 512;
+    let mut render_view: String = "quad".into();
+    let mut body_file: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--attach" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --attach requires a .glb file path");
+                    process::exit(2);
+                }
+                attach_paths.push(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--clips" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --clips requires comma-separated clip names");
+                    process::exit(2);
+                }
+                for name in args[i + 1].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.clips.push(name.to_string());
+                }
+                i += 2;
+            }
+            "--sample-step" => {
+                let n = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0);
+                let Some(n) = n else {
+                    eprintln!("ERR: --sample-step requires a positive integer");
+                    process::exit(2);
+                };
+                opts.sample_step = n;
+                i += 2;
+            }
+            "--fps" => {
+                let f = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|f| f.is_finite() && *f > 0.0);
+                let Some(f) = f else {
+                    eprintln!("ERR: --fps requires a positive finite number");
+                    process::exit(2);
+                };
+                opts.sample_fps = Some(f);
+                i += 2;
+            }
+            "--subbones" => {
+                opts.subbones = true;
+                i += 1;
+            }
+            "--all-pairs" => {
+                opts.all_pairs = true;
+                i += 1;
+            }
+            "--contact-tolerance" => {
+                let t = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|t| t.is_finite() && *t > 0.0);
+                let Some(t) = t else {
+                    eprintln!("ERR: --contact-tolerance requires a positive finite length");
+                    process::exit(2);
+                };
+                opts.contact_tolerance = Some(t);
+                i += 2;
+            }
+            "--report-disjoint" => {
+                opts.report_disjoint = true;
+                i += 1;
+            }
+            "--rigid-joints" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --rigid-joints requires comma-separated joint names");
+                    process::exit(2);
+                }
+                for j in args[i + 1].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.rigid_joints.push(j.to_string());
+                }
+                i += 2;
+            }
+            "--rigid-drift-warn" => {
+                let d = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|d| d.is_finite() && *d >= 0.0);
+                let Some(d) = d else {
+                    eprintln!("ERR: --rigid-drift-warn requires a non-negative finite threshold");
+                    process::exit(2);
+                };
+                opts.rigid_drift_warn = d;
+                i += 2;
+            }
+            "--yup" => {
+                opts.convert_yup = true;
+                i += 1;
+            }
+            "--no-yup" => {
+                opts.convert_yup = false;
+                i += 1;
+            }
+            "--render" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --render requires a .png output path");
+                    process::exit(2);
+                }
+                render_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--render-clip" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --render-clip requires a clip name");
+                    process::exit(2);
+                }
+                render_clip = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--render-time" => {
+                let t = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|t| t.is_finite() && *t >= 0.0);
+                let Some(t) = t else {
+                    eprintln!("ERR: --render-time requires a non-negative finite timestamp");
+                    process::exit(2);
+                };
+                render_time = Some(t);
+                i += 2;
+            }
+            "--view" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
+                    process::exit(2);
+                }
+                render_view = args[i + 1].clone();
+                i += 2;
+            }
+            "--size" => {
+                let sz = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&sz| sz > 0);
+                let Some(sz) = sz else {
+                    eprintln!("ERR: --size requires a positive integer");
+                    process::exit(2);
+                };
+                render_size = sz;
+                i += 2;
+            }
+            "--fail-on-hits" => {
+                fail_on_hits = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("ERR: unknown flag '{arg}' for `sculta rig-audit`. Run `sculta --help`.");
+                process::exit(2);
+            }
+            arg if body_file.is_none() => {
+                body_file = Some(PathBuf::from(arg));
+                i += 1;
+            }
+            arg => {
+                eprintln!("ERR: unexpected extra argument '{arg}' for `sculta rig-audit`");
+                process::exit(2);
+            }
+        }
+    }
+
+    let Some(body_path) = body_file else {
+        eprintln!("ERR: `sculta rig-audit` requires a rigged .glb file");
+        process::exit(2);
+    };
+    if let Some(ref png) = render_path {
+        require_extension("--render", png, "png");
+    }
+
+    let fail_err = |msg: String| -> ! {
+        if as_json {
+            write_stdout_line(&serde_json::json!({ "ok": false, "error": msg }).to_string());
+        } else {
+            eprintln!("ERR: {msg}");
+        }
+        process::exit(1);
+    };
+
+    let t0 = std::time::Instant::now();
+    let body = sculta_core::RiggedAsset::from_glb_file(&body_path).unwrap_or_else(|e| fail_err(e));
+    let mut attached = Vec::with_capacity(attach_paths.len());
+    for ap in &attach_paths {
+        let att = sculta_core::RiggedAsset::from_glb_file(ap).unwrap_or_else(|e| fail_err(e));
+        attached.push(att);
+    }
+
+    let report = sculta_core::audit_rig(&body, &attached, &opts);
+
+    if let Some(ref png) = render_path {
+        let (chosen_clip, chosen_time) = if render_clip.is_some() || render_time.is_some() {
+            let cn = render_clip
+                .as_deref()
+                .or_else(|| report.clips.first().map(|c| c.name.as_str()));
+            let ct = render_time.unwrap_or(0.0);
+            (cn, ct)
+        } else if let Some(ref wh) = report.worst_hit {
+            (Some(wh.clip.as_str()), wh.time)
+        } else if let Some(ref ws) = report.worst_strain {
+            (Some(ws.clip.as_str()), ws.time)
+        } else {
+            (report.clips.first().map(|c| c.name.as_str()), 0.0)
+        };
+        let render_opts = sculta_core::RigRenderOptions {
+            clip_name: chosen_clip,
+            time_sec: chosen_time,
+            size: render_size,
+            view: &render_view,
+        };
+        if let Err(e) = sculta_core::render_rig_pose_png(
+            &body,
+            &attached,
+            &render_opts,
+            &opts,
+            &report.skinning.weight_outliers,
+            png,
+        ) {
+            fail_err(format!("rig-audit render failed: {e}"));
+        }
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if as_json {
+        let mut val =
+            serde_json::to_value(&report).expect("RigAuditReport serialization is infallible");
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), serde_json::json!(true));
+            obj.insert("elapsed_ms".into(), serde_json::json!(elapsed_ms));
+            obj.insert(
+                "text".into(),
+                serde_json::json!(report.summary_text(elapsed_ms)),
+            );
+        }
+        write_stdout_line(&val.to_string());
+    } else {
+        write_stdout_line(&report.summary_text(elapsed_ms));
+    }
+
+    if fail_on_hits && !report.clean {
+        process::exit(3);
     }
 }

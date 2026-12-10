@@ -58,6 +58,9 @@ EOF
 
 # 3. Standalone deterministic geometric lint + pairwise assembly contact graph
 sculta lint --json script.sculta
+
+# 4. Animated glTF 2.0 rigged-character skinning, rigid-part drift, and BVH self-clipping audit
+sculta rig-audit hero.glb --attach weapon.glb --render worst_pose.png --json
 ```
 
 Example compact diagnostic returned to the agent (~85 tokens):

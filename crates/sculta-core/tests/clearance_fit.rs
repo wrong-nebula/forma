@@ -138,3 +138,53 @@ fn translated_boxes_agree_with_analytical_distance() {
         }
     }
 }
+
+#[test]
+fn intersection_detail_localizes_piercing_overlap_and_containment() {
+    use sculta_core::{classify_contact_detailed, ContactKind};
+
+    // 1. Coplanar-sided stacked boxes overlapping by exact 0.5 along Z -> exact depth ~= 0.5
+    let mut a = make_box(10.0, 10.0, 2.0, 1);
+    a.translate(Vec3::new(0.0, 0.0, 1.0)); // z in [0, 2]
+    let mut pen = make_box(10.0, 10.0, 2.0, 2);
+    pen.translate(Vec3::new(0.0, 0.0, 2.5)); // z in [1.5, 3.5]
+    let rep = clearance(&a, &pen);
+    assert!(rep.intersecting);
+    let d = rep.detail.as_ref().expect("intersecting clearance must populate detail");
+    assert!(
+        (d.penetration_depth - 0.5).abs() < 0.02,
+        "expected ~0.5 penetration depth, got {}",
+        d.penetration_depth
+    );
+    assert!(d.colliding_tris_a > 0 && d.colliding_tris_b > 0);
+    assert!(rep.summary("a", "pen").contains("depth="));
+
+    // 2. Transverse piercing bars -> non-zero colliding triangle pairs + bounded sample_pairs
+    let bar_a = bar(1.0, 0.08, 0.10, Vec3::ZERO);
+    let bar_b = bar(0.08, 1.0, 0.06, Vec3::new(0.08, 0.10, 0.005));
+    let (kind, dist, detail) = classify_contact_detailed(&bar_a, &bar_b, 3e-4, None);
+    assert_eq!(kind, ContactKind::Intersecting);
+    assert_eq!(dist, 0.0);
+    let bd = detail.expect("piercing bars must populate IntersectionDetail");
+    assert!(bd.colliding_tri_pairs > 0);
+    assert!(!bd.sample_pairs.is_empty() && bd.sample_pairs.len() <= 16);
+    assert!(bd.penetration_depth > 0.0);
+
+    // 3. Full containment -> positive penetration depth and centroid inside outer box
+    let outer = bar(2.0, 2.0, 2.0, Vec3::ZERO);
+    let inner = bar(0.4, 0.4, 0.4, Vec3::new(0.1, 0.0, 0.0));
+    let crep = clearance(&outer, &inner);
+    assert!(crep.intersecting);
+    let cd = crep.detail.expect("contained solid must populate IntersectionDetail");
+    assert!(cd.penetration_depth > 0.5, "got {}", cd.penetration_depth);
+    assert!(cd.contact_centroid[0].abs() < 0.5);
+
+    // 4. Flush contact and disjoint parts must omit detail (None -> 0 extra JSON fields)
+    let flush = bar(10.0, 10.0, 2.0, Vec3::new(0.0, 0.0, 3.0));
+    let frep = clearance(&a, &flush);
+    assert!(frep.flush_contact && !frep.intersecting);
+    assert!(frep.detail.is_none());
+    let (dkind, _, ddetail) = classify_contact_detailed(&a, &bar(1.0, 1.0, 1.0, Vec3::new(50.0, 0.0, 0.0)), 3e-4, None);
+    assert_eq!(dkind, ContactKind::Disjoint);
+    assert!(ddetail.is_none());
+}

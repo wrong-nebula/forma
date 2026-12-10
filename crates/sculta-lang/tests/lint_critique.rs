@@ -129,6 +129,13 @@ fn layer_a_lint_detects_all_failure_modes() {
     );
     assert_eq!(r_clash.contacts.len(), 1);
     assert_eq!(r_clash.contacts[0].kind, ContactKind::Intersecting);
+    let clash_detail = r_clash.contacts[0]
+        .detail
+        .as_ref()
+        .expect("PART_INTERSECTION contact must include localized IntersectionDetail");
+    assert!(clash_detail.penetration_depth > 0.4);
+    assert!(clash_detail.colliding_tris_a > 0 && clash_detail.colliding_tris_b > 0);
+    assert!(r_gap.contacts[0].detail.is_none());
 
     // 6. Oversized pin piercing through a smaller bore -> PART_INTERSECTION
     let s_pin_clash = eval_clean_scene(
