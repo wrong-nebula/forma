@@ -513,12 +513,29 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" && headers.contains_key("content-length") {
+                HttpResponse::json(400, "Bad Request", json!({ "error": "duplicate Content-Length header" }))
+                    .write_to(&mut stream);
+                return;
+            }
+            headers.insert(key, val);
         }
         if headers.len() > 64 {
             HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
             return;
         }
+    }
+
+    if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+        HttpResponse::json(
+            400,
+            "Bad Request",
+            json!({ "error": "conflicting Transfer-Encoding and Content-Length headers" }),
+        )
+        .write_to(&mut stream);
+        return;
     }
 
     if headers
@@ -531,14 +548,21 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
 
     let content_len: usize = match headers.get("content-length") {
         None => 0,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => {
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
                 HttpResponse::json(400, "Bad Request", json!({ "error": "invalid Content-Length header" }))
                     .write_to(&mut stream);
                 return;
             }
-        },
+            match raw.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    HttpResponse::json(400, "Bad Request", json!({ "error": "invalid Content-Length header" }))
+                        .write_to(&mut stream);
+                    return;
+                }
+            }
+        }
     };
     if content_len > MAX_BODY_BYTES {
         HttpResponse::json(413, "Payload Too Large", json!({ "error": format!("payload exceeds {MAX_BODY_BYTES} bytes") })).write_to(&mut stream);
@@ -776,7 +800,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let srv = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (stream, _) = listener.accept().unwrap();
                 handle_connection(stream, 2);
             }
@@ -808,6 +832,17 @@ mod tests {
         let mut resp2 = String::new();
         c2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp2}");
+
+        // 3. Duplicate conflicting Content-Length -> 400 Bad Request
+        let mut c3 = TcpStream::connect(addr).unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c3.write_all(
+            b"POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 25\r\n\r\n{\"code\":\"a = box(1,1,1)\"}",
+        )
+        .unwrap();
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp3}");
 
         srv.join().unwrap();
     }

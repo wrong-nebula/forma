@@ -29,7 +29,7 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                 for part in tail.iter().rev() {
                     out.push(part);
                 }
-                return Ok(normalize_lexically(&out));
+                return Ok(out);
             }
             if let Ok(meta) = std::fs::symlink_metadata(cur) {
                 if meta.file_type().is_symlink() {
@@ -43,7 +43,7 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                     for part in tail.iter().rev() {
                         next.push(part);
                     }
-                    break normalize_lexically(&next);
+                    break next;
                 }
             }
             match (cur.parent(), cur.components().next_back()) {
@@ -51,9 +51,11 @@ pub fn canonical_path(p: &Path) -> Result<PathBuf, String> {
                     tail.push(name.to_os_string());
                     cur = parent;
                 }
-                (Some(parent), Some(Component::ParentDir)) => {
-                    tail.push(std::ffi::OsString::from(".."));
-                    cur = parent;
+                (_, Some(Component::ParentDir)) => {
+                    return Err(format!(
+                        "path '{}' cannot use '..' across a non-existent directory",
+                        p.display()
+                    ));
                 }
                 (Some(parent), Some(Component::CurDir)) => {
                     cur = parent;
@@ -235,5 +237,36 @@ mod tests {
             }
         }
         assert!(parse_mcp_root_args(&["--root", missing], None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_refuses_nonexistent_dotdot_symlink_bypass() {
+        let base = std::env::temp_dir().join(format!("sculta_fs_roots_bypass_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("new_out.stl"), root.join("dangling.stl")).unwrap();
+        let roots = vec![canonical_path(&root).unwrap()];
+
+        let via_nonexistent_link = root.join("nonexistent").join("..").join("link").join("escaped.stl");
+        assert!(check_inside_roots(&roots, via_nonexistent_link.to_str().unwrap(), "output path").is_err());
+
+        let via_nonexistent_dangling = root.join("nonexistent").join("..").join("dangling.stl");
+        assert!(check_inside_roots(&roots, via_nonexistent_dangling.to_str().unwrap(), "output path").is_err());
+
+        let via_outside_mkdir = root
+            .join("link")
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("root")
+            .join("ok.stl");
+        assert!(check_inside_roots(&roots, via_outside_mkdir.to_str().unwrap(), "output path").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

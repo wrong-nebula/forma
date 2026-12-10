@@ -26,3 +26,6 @@ notes/
 
 # Local experimental workspace (independent Cargo workspace & git repo)
 caulker/
+
+# Tear saved property failures
+.tear-failures/

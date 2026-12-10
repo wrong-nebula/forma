@@ -887,3 +887,47 @@ fn gpu_instance_rotation_uses_accessor_stride_and_parent_transform() {
     assert_eq!(parts[0].1.aabb().max.x, 12.0);
     assert_eq!(parts[1].1.aabb().min.x, 8.0);
 }
+
+#[test]
+fn undo_plus_edit_and_readonly_queries_preserve_undo_history_and_clear_query_notes() {
+    // 1. In-script undo() followed by new edit must push pre-eval snapshot so subsequent undo restores it.
+    let mut s = Scene::new();
+    eval_script(&mut s, Dialect::Pipe, "a = box(2, 2, 2)").unwrap();
+    eval_script(&mut s, Dialect::Pipe, "undo()\nc = box(1, 1, 5)").unwrap();
+    assert_eq!(s.part_names(), vec!["c"]);
+    s.undo().expect("undo after undo()+edit must restore pre-eval state");
+    assert_eq!(s.part_names(), vec!["a"]);
+    s.undo().expect("second undo restores empty scene");
+    assert!(s.part_names().is_empty());
+
+    // 2. Read-only query eval must not push a duplicate undo frame or leak query_notes into observe().
+    let mut s2 = Scene::new();
+    eval_script(&mut s2, Dialect::Pipe, "a = box(2, 2, 2)").unwrap();
+    let rev_before = s2.revision();
+    let obs = eval_script(&mut s2, Dialect::Pipe, "section(a, 0)").unwrap();
+    assert!(obs.text.contains("query: section(a"), "eval observation includes query note");
+    assert_eq!(s2.revision(), rev_before, "read-only query must not bump revision");
+    assert!(
+        !s2.observe(0.0, None).text.contains("query:"),
+        "subsequent observe/inspect must not repeat stale query_notes"
+    );
+    s2.undo().expect("undo after read-only query undoes prior mutation");
+    assert!(s2.part_names().is_empty(), "undo must revert `a = box(2,2,2)`, not the no-op query");
+}
+
+#[test]
+fn repeated_radial_pattern_on_origin_cylinder_stays_watertight_and_fast() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, "p = cyl(0.8, 2)").unwrap();
+    eval_script(&mut s, Dialect::Pipe, "p = p | pattern_radial(3, axis=z)").unwrap();
+    let f1 = s.get_part("p").unwrap().faces.len();
+    eval_script(&mut s, Dialect::Pipe, "p = p | pattern_radial(3, axis=z)").unwrap();
+    let inv = s.get_invariants("p").unwrap();
+    assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+    assert!(
+        inv.faces <= f1 * 2,
+        "repeated radial pattern should not explode face count: f1={f1}, f2={}",
+        inv.faces
+    );
+}

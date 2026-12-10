@@ -443,3 +443,38 @@ fn mcp_root_limits_reads_writes_and_load() {
     assert_eq!(typo.status.code(), Some(2));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn step_roundtrip_preserves_watertight_manifold_on_torus_sphere_bore_and_rotated_flange() {
+    use sculta_core::MeshInvariants;
+
+    for (name, script) in [
+        ("torus", "units(\"mm\")\nring = torus(18, 5)"),
+        ("sphere_bore", "units(\"mm\")\ns = sphere(15) | cut(cyl(5, 40))"),
+        (
+            "rotated_flange",
+            "units(\"mm\")\nrf = box(30, 20, 8) | cut(cyl(4, 20)) | rot(15, 25, 0)",
+        ),
+    ] {
+        let mut src = sculta_core::Scene::new();
+        src.strict_manifold = true;
+        sculta_lang::eval_script(&mut src, sculta_lang::Dialect::Pipe, script).unwrap();
+        let src_part = src.part_names()[0].clone();
+        let src_vol = src.get_invariants(&src_part).unwrap().volume;
+
+        let step_bytes = src.export_scene_bytes("step").unwrap();
+        let imported = import_step_bytes(&step_bytes).unwrap();
+        let imp_mesh = imported.scene.get_part(&src_part).unwrap();
+        let inv = MeshInvariants::compute(imp_mesh);
+        assert!(
+            inv.watertight && inv.consistent_winding && inv.non_manifold_edges == 0 && inv.boundary_edges == 0,
+            "{name} STEP import broke manifold invariants: {inv:?}"
+        );
+        let rel_vol = (inv.volume - src_vol).abs() / src_vol.max(1e-6);
+        assert!(
+            rel_vol < 0.05,
+            "{name} STEP import volume drift too large: src={src_vol}, imported={} (rel={rel_vol:.4})",
+            inv.volume
+        );
+    }
+}

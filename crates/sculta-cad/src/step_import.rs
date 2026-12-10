@@ -1122,6 +1122,71 @@ fn tessellate_planar_face(
     }
 }
 
+/// Remove trailing closing duplicate and consecutive near-duplicate points from a closed loop.
+fn clean_closed_ring(pts: &[Vec3], eps: f64) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last().is_none_or(|&prev| (p - prev).len() > eps) {
+            out.push(p);
+        }
+    }
+    while out.len() > 1 && (out[0] - out[out.len() - 1]).len() <= eps {
+        out.pop();
+    }
+    out
+}
+
+/// Ensure a closed 3D ring runs CCW when viewed from `+ax`.
+fn orient_ring_ccw(ring: &mut [Vec3], origin: Vec3, ax: Vec3) {
+    if ring.len() < 3 {
+        return;
+    }
+    let mut signed_area = 0.0;
+    for i in 0..ring.len() {
+        let a = ring[i] - origin;
+        let b = ring[(i + 1) % ring.len()] - origin;
+        signed_area += a.cross(b).dot(ax);
+    }
+    if signed_area < 0.0 {
+        ring.reverse();
+    }
+}
+
+/// Find the cyclic rotation of `ring1` that best aligns its angular positions around `ax` with `ring0`.
+fn best_ring_shift(ring0: &[Vec3], ring1: &[Vec3], origin: Vec3, ax: Vec3, u: Vec3, v: Vec3) -> usize {
+    let n = ring0.len();
+    if n == 0 || ring1.len() != n {
+        return 0;
+    }
+    let ang = |p: Vec3| -> f64 {
+        let d = p - origin;
+        let radial = d - ax * d.dot(ax);
+        radial.dot(v).atan2(radial.dot(u))
+    };
+    let a0: Vec<f64> = ring0.iter().map(|&p| ang(p)).collect();
+    let a1: Vec<f64> = ring1.iter().map(|&p| ang(p)).collect();
+    let mut best_shift = 0usize;
+    let mut best_err = f64::INFINITY;
+    for shift in 0..n {
+        let mut err = 0.0;
+        for i in 0..n {
+            let mut d = a1[(i + shift) % n] - a0[i];
+            while d > std::f64::consts::PI {
+                d -= std::f64::consts::TAU;
+            }
+            while d < -std::f64::consts::PI {
+                d += std::f64::consts::TAU;
+            }
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_shift = shift;
+        }
+    }
+    best_shift
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "analytic STEP face tessellator takes surface frame, bounds, and target mesh metadata"
@@ -1147,6 +1212,43 @@ fn tessellate_cylinder_face(
         ax.cross(fb).normalized()
     };
     let v = ax.cross(u).normalized();
+
+    // Fast exact path: when bounded by 2 closed loops of matching vertex count (e.g. rotated
+    // circular rims or BSpline sphere-cylinder intersections), bridge the loop vertices directly
+    // so they weld vertex-for-vertex with adjacent faces regardless of frame orientation.
+    if loops.len() == 2 {
+        let eps = (radius * 1e-5).max(1e-8);
+        let mut r0 = clean_closed_ring(&loops[0].0, eps);
+        let mut r1 = clean_closed_ring(&loops[1].0, eps);
+        if r0.len() >= 3 && r0.len() == r1.len() {
+            let z0: f64 = r0.iter().map(|&p| (p - origin).dot(ax)).sum::<f64>() / r0.len() as f64;
+            let z1: f64 = r1.iter().map(|&p| (p - origin).dot(ax)).sum::<f64>() / r1.len() as f64;
+            if (z1 - z0).abs() > 1e-9 {
+                if z0 > z1 {
+                    std::mem::swap(&mut r0, &mut r1);
+                }
+                orient_ring_ccw(&mut r0, origin, ax);
+                orient_ring_ccw(&mut r1, origin, ax);
+                let shift = best_ring_shift(&r0, &r1, origin, ax, u, v);
+                r1.rotate_left(shift);
+                let n = r0.len();
+                let ring0: Vec<usize> = r0.iter().map(|&p| mesh.add_vert(p)).collect();
+                let ring1: Vec<usize> = r1.iter().map(|&p| mesh.add_vert(p)).collect();
+                for i in 0..n {
+                    let ni = (i + 1) % n;
+                    let quad = if same_sense {
+                        SmallVec::from_slice(&[ring0[i], ring0[ni], ring1[ni], ring1[i]])
+                    } else {
+                        SmallVec::from_slice(&[ring0[i], ring1[i], ring1[ni], ring0[ni]])
+                    };
+                    let fi = mesh.add_face(quad, op_id, Some("step_cyl"));
+                    mesh.faces[fi].surface = Some(sr);
+                    mesh.faces[fi].mat_id = mat_id;
+                }
+                return;
+            }
+        }
+    }
 
     let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut angles = Vec::with_capacity(all_pts.len());
@@ -1214,6 +1316,41 @@ fn tessellate_cone_face(
     let v = ax.cross(u).normalized();
     let tan_a = semi_angle.tan();
 
+    // Direct 2-ring bridge when bounded by 2 matching closed loops (handles rotated frustums cleanly).
+    if loops.len() == 2 {
+        let eps = (base_radius.max(1.0) * 1e-5).max(1e-8);
+        let mut r0 = clean_closed_ring(&loops[0].0, eps);
+        let mut r1 = clean_closed_ring(&loops[1].0, eps);
+        if r0.len() >= 3 && r0.len() == r1.len() {
+            let z0: f64 = r0.iter().map(|&p| (p - origin).dot(ax)).sum::<f64>() / r0.len() as f64;
+            let z1: f64 = r1.iter().map(|&p| (p - origin).dot(ax)).sum::<f64>() / r1.len() as f64;
+            if (z1 - z0).abs() > 1e-9 {
+                if z0 > z1 {
+                    std::mem::swap(&mut r0, &mut r1);
+                }
+                orient_ring_ccw(&mut r0, origin, ax);
+                orient_ring_ccw(&mut r1, origin, ax);
+                let shift = best_ring_shift(&r0, &r1, origin, ax, u, v);
+                r1.rotate_left(shift);
+                let n = r0.len();
+                let ring0: Vec<usize> = r0.iter().map(|&p| mesh.add_vert(p)).collect();
+                let ring1: Vec<usize> = r1.iter().map(|&p| mesh.add_vert(p)).collect();
+                for i in 0..n {
+                    let ni = (i + 1) % n;
+                    let quad = if same_sense {
+                        SmallVec::from_slice(&[ring0[i], ring0[ni], ring1[ni], ring1[i]])
+                    } else {
+                        SmallVec::from_slice(&[ring0[i], ring1[i], ring1[ni], ring0[ni]])
+                    };
+                    let fi = mesh.add_face(quad, op_id, Some("step_cone"));
+                    mesh.faces[fi].surface = Some(sr);
+                    mesh.faces[fi].mat_id = mat_id;
+                }
+                return;
+            }
+        }
+    }
+
     let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
     for &p in &all_pts {
         let z = (p - origin).dot(ax);
@@ -1274,6 +1411,81 @@ fn tessellate_sphere_face(
     mat_id: u16,
     op_id: u32,
 ) {
+    let eps = (radius * 1e-5).max(1e-8);
+
+    // Spherical zone bounded by 2 closed loops (e.g. a sphere with a cylindrical through-bore):
+    // pin the bottom and top rings to the exact boundary loop vertices so they weld seamlessly
+    // with the adjoining bore surface.
+    if loops.len() == 2 {
+        let mut r0 = clean_closed_ring(&loops[0].0, eps);
+        let mut r1 = clean_closed_ring(&loops[1].0, eps);
+        if r0.len() >= 3 && r0.len() == r1.len() {
+            let c0 = r0.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / r0.len() as f64);
+            let c1 = r1.iter().copied().fold(Vec3::ZERO, |a, b| a + b) * (1.0 / r1.len() as f64);
+            let axis_vec = c1 - c0;
+            if axis_vec.len() > 1e-6 * radius {
+                let ax = axis_vec.normalized();
+                let u = {
+                    let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                    ax.cross(fb).normalized()
+                };
+                let v = ax.cross(u).normalized();
+                orient_ring_ccw(&mut r0, center, ax);
+                orient_ring_ccw(&mut r1, center, ax);
+                let shift = best_ring_shift(&r0, &r1, center, ax, u, v);
+                r1.rotate_left(shift);
+
+                let n = r0.len();
+                let v_segs = 8usize;
+                let mut rings: Vec<Vec<usize>> = Vec::with_capacity(v_segs + 1);
+                rings.push(r0.iter().map(|&p| mesh.add_vert(p)).collect());
+                for j in 1..v_segs {
+                    let t = j as f64 / v_segs as f64;
+                    let mut ring = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let d0 = (r0[i] - center).normalized();
+                        let d1 = (r1[i] - center).normalized();
+                        let lat0 = d0.dot(ax).clamp(-1.0, 1.0).asin();
+                        let lat1 = d1.dot(ax).clamp(-1.0, 1.0).asin();
+                        let lat = lat0 + (lat1 - lat0) * t;
+                        let rad0 = d0 - ax * d0.dot(ax);
+                        let rad1 = d1 - ax * d1.dot(ax);
+                        let rad = (rad0 * (1.0 - t) + rad1 * t).normalized();
+                        let (sl, cl) = lat.sin_cos();
+                        ring.push(mesh.add_vert(center + (rad * cl + ax * sl) * radius));
+                    }
+                    rings.push(ring);
+                }
+                rings.push(r1.iter().map(|&p| mesh.add_vert(p)).collect());
+
+                for j in 0..v_segs {
+                    for i in 0..n {
+                        let ni = (i + 1) % n;
+                        let quad = if same_sense {
+                            SmallVec::from_slice(&[
+                                rings[j][i],
+                                rings[j][ni],
+                                rings[j + 1][ni],
+                                rings[j + 1][i],
+                            ])
+                        } else {
+                            SmallVec::from_slice(&[
+                                rings[j][i],
+                                rings[j + 1][i],
+                                rings[j + 1][ni],
+                                rings[j][ni],
+                            ])
+                        };
+                        let fi = mesh.add_face(quad, op_id, Some("step_sphere"));
+                        mesh.faces[fi].surface = Some(sr);
+                        mesh.faces[fi].mat_id = mat_id;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     let z = axis.normalized();
     let x = (ref_dir - z * ref_dir.dot(z)).normalized();
     let y = z.cross(x).normalized();
@@ -1354,30 +1566,40 @@ fn tessellate_torus_face(
     let x = (ref_dir - z * ref_dir.dot(z)).normalized();
     let y = z.cross(x).normalized();
     let all_pts: Vec<Vec3> = loops.iter().flat_map(|(l, _)| l.iter().copied()).collect();
-    let u_angles: Vec<f64> = all_pts
-        .iter()
-        .map(|&p| {
-            let d = p - center;
-            d.dot(y).atan2(d.dot(x))
-        })
-        .collect();
+    let mut u_angles = Vec::with_capacity(all_pts.len());
+    let mut v_angles = Vec::with_capacity(all_pts.len());
+    for &p in &all_pts {
+        let d = p - center;
+        let u = d.dot(y).atan2(d.dot(x));
+        let (su, cu) = u.sin_cos();
+        let rad = x * cu + y * su;
+        let v = d.dot(z).atan2(d.dot(rad) - major_r);
+        u_angles.push(u);
+        v_angles.push(v);
+    }
     let (u_start, u_sweep, u_full) = if u_angles.is_empty() {
         (0.0, std::f64::consts::TAU, true)
     } else {
         angular_span(&u_angles)
     };
-    let u_segs = ((u_sweep / std::f64::consts::TAU * 24.0).ceil() as usize).clamp(6, 32);
-    let v_segs = 16usize;
+    let (v_start, v_sweep, v_full) = if v_angles.is_empty() {
+        (0.0, std::f64::consts::TAU, true)
+    } else {
+        angular_span(&v_angles)
+    };
+    let u_segs = ((u_sweep / std::f64::consts::TAU * 24.0).round() as usize).clamp(4, 32);
+    let v_segs = ((v_sweep / std::f64::consts::TAU * 16.0).round() as usize).clamp(4, 32);
     let u_cnt = if u_full { u_segs } else { u_segs + 1 };
+    let v_cnt = if v_full { v_segs } else { v_segs + 1 };
     let mut rings = Vec::with_capacity(u_cnt);
     for i in 0..u_cnt {
         let u = u_start + u_sweep * (i as f64 / u_segs as f64);
         let (su, cu) = u.sin_cos();
         let rad = x * cu + y * su;
         let rc = center + rad * major_r;
-        let mut ring = Vec::with_capacity(v_segs);
-        for j in 0..v_segs {
-            let v = std::f64::consts::TAU * (j as f64 / v_segs as f64);
+        let mut ring = Vec::with_capacity(v_cnt);
+        for j in 0..v_cnt {
+            let v = v_start + v_sweep * (j as f64 / v_segs as f64);
             let (sv, cv) = v.sin_cos();
             ring.push(mesh.add_vert(rc + rad * (minor_r * cv) + z * (minor_r * sv)));
         }
@@ -1386,7 +1608,7 @@ fn tessellate_torus_face(
     for i in 0..u_segs {
         let ni = if u_full { (i + 1) % u_segs } else { i + 1 };
         for j in 0..v_segs {
-            let nj = (j + 1) % v_segs;
+            let nj = if v_full { (j + 1) % v_segs } else { j + 1 };
             let quad = if same_sense {
                 SmallVec::from_slice(&[rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]])
             } else {

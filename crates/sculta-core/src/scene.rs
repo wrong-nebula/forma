@@ -144,6 +144,10 @@ struct SceneSnapshot {
 struct SceneHistory {
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
+    undo_ops: u64,
+    mutation_ops: u64,
+    last_undo_unit: Unit,
+    last_undo_export: ExportSettings,
 }
 
 /// Full transactional savepoint for `eval_script`, isolated from `undo_stack` and `snapshots`
@@ -249,6 +253,7 @@ impl Scene {
         if self.unit != unit {
             self.push_undo();
             self.unit = unit;
+            self.history.mutation_ops += 1;
             self.revision += 1;
         }
     }
@@ -322,7 +327,15 @@ impl Scene {
 
     /// Persist a scalar variable on the scene (participates in transactional checkpoints, rollbacks, and undo).
     pub fn set_scalar(&mut self, name: impl Into<String>, val: f64) {
-        self.scalars.insert(name.into(), val);
+        let key = name.into();
+        let changed = self
+            .scalars
+            .get(&key)
+            .is_none_or(|prev| prev.to_bits() != val.to_bits());
+        self.scalars.insert(key, val);
+        if changed {
+            self.history.mutation_ops += 1;
+        }
     }
 
     /// Look up a persisted scalar variable on the scene.
@@ -337,7 +350,10 @@ impl Scene {
 
     /// Remove all persisted scalar variables from the scene.
     pub fn clear_scalars(&mut self) {
-        self.scalars.clear();
+        if !self.scalars.is_empty() {
+            self.scalars.clear();
+            self.history.mutation_ops += 1;
+        }
     }
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
@@ -965,15 +981,33 @@ impl Scene {
     }
 
     pub fn commit_transaction(&mut self, tx: SceneTransaction) {
-        if self.revision > tx.pre_revision
-            || self.unit != tx.pre_snapshot.unit
-            || self.export_settings != tx.pre_snapshot.export_settings
-        {
+        let had_undo = self.history.undo_ops > tx.history.undo_ops;
+        let unit_changed_directly = if had_undo {
+            self.unit != self.history.last_undo_unit
+        } else {
+            self.unit != tx.pre_snapshot.unit
+        };
+        let export_changed_directly = if had_undo {
+            self.export_settings != self.history.last_undo_export
+        } else {
+            self.export_settings != tx.pre_snapshot.export_settings
+        };
+        let had_mutation = self.history.mutation_ops > tx.history.mutation_ops
+            || unit_changed_directly
+            || export_changed_directly;
+        let rev_mutated =
+            self.revision > tx.pre_revision || unit_changed_directly || export_changed_directly;
+
+        if rev_mutated || had_undo {
             self.revision = tx.pre_revision + 1;
         }
-        // Push the pre-eval snapshot onto undo_stack unless the script already shrank undo_stack
-        // (e.g. standalone `eval("undo()")`), in which case preserve the user's explicit undo.
-        if self.history.undo_stack.len() >= tx.history.undo_stack.len() {
+
+        // Only push an undo frame when the transaction actually mutated state (not on read-only
+        // queries like `section()`/`features()`/`checkpoint()`, and not on a standalone `undo()`).
+        // When a script runs `undo()` and then performs new mutations, restore the pre-tx undo
+        // stack and push `tx.pre_snapshot` so a subsequent `undo` reverts the whole eval atomically.
+        if had_mutation {
+            self.history.undo_stack = tx.history.undo_stack;
             self.history.undo_stack.push(tx.pre_snapshot);
             if self.history.undo_stack.len() > 64 {
                 self.history.undo_stack.remove(0);
@@ -1053,6 +1087,7 @@ impl Scene {
         })?;
         self.push_undo();
         self.restore_snapshot(snap);
+        self.history.mutation_ops += 1;
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -1066,6 +1101,9 @@ impl Scene {
             .pop()
             .ok_or(SceneError::NothingToUndo)?;
         self.restore_snapshot(snap);
+        self.history.undo_ops += 1;
+        self.history.last_undo_unit = self.unit;
+        self.history.last_undo_export = self.export_settings;
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
@@ -1263,6 +1301,7 @@ impl Scene {
             cached_self_ix,
         ));
         self.parts.insert(name, entry);
+        self.history.mutation_ops += 1;
         self.revision += 1;
         Ok(inv)
     }
@@ -1309,6 +1348,7 @@ impl Scene {
             if self.last_modified.as_deref() == Some(name) {
                 self.last_modified = self.parts.keys().next_back().cloned();
             }
+            self.history.mutation_ops += 1;
             self.revision += 1;
             Ok(())
         } else {
@@ -1348,6 +1388,7 @@ impl Scene {
             entry.self_ix.get().copied(),
         );
         self.parts.insert(target, Arc::new(next));
+        self.history.mutation_ops += 1;
         self.revision += 1;
         Ok(())
     }
@@ -1385,6 +1426,7 @@ impl Scene {
                 self.part_list_str(),
             ));
         }
+        self.history.mutation_ops += 1;
         self.revision += 1;
         Ok(())
     }
@@ -1454,6 +1496,7 @@ impl Scene {
             })
             .collect();
         self.instances.insert(name, entries);
+        self.history.mutation_ops += 1;
         self.revision += 1;
         Ok(count)
     }
