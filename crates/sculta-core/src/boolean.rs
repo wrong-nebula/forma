@@ -2565,6 +2565,28 @@ fn assemble_clean_mesh(
     (m, bad)
 }
 
+thread_local! {
+    /// Set while a textured boolean runs: coplanar simplification then only merges faces that come
+    /// from the same source face, so every output face stays inside its source triangle (UVs can
+    /// be recovered exactly by interpolation).
+    static LINEAGE_SAFE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope guard enabling lineage-safe simplification on this thread.
+pub(crate) struct LineageSafeGuard(bool);
+
+impl LineageSafeGuard {
+    pub(crate) fn new() -> Self {
+        Self(LINEAGE_SAFE.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for LineageSafeGuard {
+    fn drop(&mut self) {
+        LINEAGE_SAFE.with(|c| c.set(self.0));
+    }
+}
+
 /// Seal isolated 3-edge micro-sliver boundary holes `(a -> b -> c -> a)` left when `emit_poly_tris`
 /// drops a near-collinear seam triangle (height < 1e-4). Adds the matching closing triangle `[a, c, b]`
 /// (inheriting material/tag from the longest adjacent edge), which `unfold_coplanar_slivers` then
@@ -2782,6 +2804,8 @@ fn unfold_coplanar_slivers(
     if nf < 4 {
         return false;
     }
+    // A textured boolean recovers UVs from each face's source face, so never flip across two.
+    let lineage_safe = LINEAGE_SAFE.with(|c| c.get());
     let mut ever_saved = if undo.is_some() {
         vec![false; nf]
     } else {
@@ -2832,6 +2856,7 @@ fn unfold_coplanar_slivers(
                     && !flipped_face[f2]
                     && mesh.faces[f1].mat_id == mesh.faces[f2].mat_id
                     && mesh.faces[f1].op_id == mesh.faces[f2].op_id
+                    && (!lineage_safe || mesh.faces[f1].lineage == mesh.faces[f2].lineage)
                 {
                     let a = mesh.faces[f1].verts[e1];
                     let b = mesh.faces[f1].verts[(e1 + 1) % 3];
@@ -3235,6 +3260,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
         }
     }
 
+    let lineage_safe = LINEAGE_SAFE.with(|c| c.get());
     let mut total_collapsed = 0usize;
     let mut nbrs_u: SmallVec<[usize; 16]> = SmallVec::new();
     let mut nbrs_v: SmallVec<[usize; 16]> = SmallVec::new();
@@ -3263,10 +3289,11 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
             let mut planes: SmallVec<[Vec3; 3]> = SmallVec::new();
             let mut surfs: SmallVec<[Option<SurfaceRef>; 3]> = SmallVec::new();
             let mat0 = mesh.faces[v_faces[u][0] as usize].mat_id;
+            let lin0 = mesh.faces[v_faces[u][0] as usize].lineage;
             let mut skip = false;
             for &fi32 in &v_faces[u] {
                 let fi = fi32 as usize;
-                if mesh.faces[fi].mat_id != mat0 {
+                if mesh.faces[fi].mat_id != mat0 || (lineage_safe && mesh.faces[fi].lineage != lin0) {
                     skip = true;
                     break;
                 }

@@ -2,14 +2,17 @@
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::{Material, PolyMesh};
+use crate::mesh::{Material, PolyMesh, Texture};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
+/// Auto-smooth angle applied to imported glTF meshes that carry `NORMAL` data.
+const IMPORT_SMOOTH_ANGLE_DEG: f64 = 60.0;
 
 fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
@@ -310,6 +313,122 @@ fn trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
     ]
 }
 
+/// Byte slice of an accessor's data plus its element stride (honours `byteStride` and `byteOffset`).
+pub(crate) fn accessor_slice<'a>(
+    acc: &Value,
+    buffer_views: &[Value],
+    bin: &'a [u8],
+    elem_size: usize,
+) -> Result<(&'a [u8], usize, usize), String> {
+    let bv_i = acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB accessor missing bufferView")? as usize;
+    let bv = buffer_views.get(bv_i).ok_or("GLB accessor bufferView OOB")?;
+    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+        + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(elem_size as u64) as usize;
+    let end = count
+        .checked_sub(1)
+        .map(|last| last.checked_mul(stride).and_then(|x| x.checked_add(off)).and_then(|x| x.checked_add(elem_size)))
+        .unwrap_or(Some(off));
+    if stride < elem_size || end.is_none_or(|e| e > bin.len()) {
+        return Err("GLB accessor slice out of bounds".into());
+    }
+    Ok((&bin[off.min(bin.len())..], stride, count))
+}
+
+/// Read a `VEC2` accessor (float, or normalized unsigned byte/short) such as `TEXCOORD_0`.
+fn read_vec2_accessor(acc: &Value, buffer_views: &[Value], bin: &[u8]) -> Result<Vec<[f32; 2]>, String> {
+    let ctype = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+    let comp = match ctype {
+        5126 => 4usize,
+        5123 => 2usize,
+        5121 => 1usize,
+        other => return Err(format!("GLB unsupported TEXCOORD componentType {other}")),
+    };
+    let (data, stride, count) = accessor_slice(acc, buffer_views, bin, comp * 2)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * stride;
+        let read = |k: usize| -> f32 {
+            let b = &data[o + k * comp..];
+            match ctype {
+                5126 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                5123 => u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0,
+                _ => b[0] as f32 / 255.0,
+            }
+        };
+        let uv = [read(0), read(1)];
+        if !uv[0].is_finite() || !uv[1].is_finite() {
+            return Err("GLB contains non-finite TEXCOORD".into());
+        }
+        out.push(uv);
+    }
+    Ok(out)
+}
+
+/// Resolve a glTF `textureInfo` (`{"index": t}`) to its embedded image, caching by image index so
+/// textures shared between materials share one `Arc` buffer.
+#[expect(clippy::rc_buffer, reason = "the cache shares Texture::data, an Arc<Vec<u8>>")]
+fn read_texture(
+    tex_info: Option<&Value>,
+    gltf: &Value,
+    buffer_views: &[Value],
+    bin: &[u8],
+    cache: &mut HashMap<usize, Texture>,
+    view_cache: &mut HashMap<usize, Arc<Vec<u8>>>,
+    budget: &mut usize,
+) -> Option<Texture> {
+    let ti = tex_info?.get("index")?.as_u64()? as usize;
+    let tex = gltf.get("textures")?.as_array()?.get(ti)?;
+    let exts = tex.get("extensions");
+    let src = exts
+        .and_then(|e| e.get("EXT_texture_webp"))
+        .and_then(|w| w.get("source"))
+        .or_else(|| tex.get("source"))?
+        .as_u64()? as usize;
+    if let Some(t) = cache.get(&src) {
+        return Some(t.clone());
+    }
+    let img = gltf.get("images")?.as_array()?.get(src)?;
+    let bv_i = img.get("bufferView")?.as_u64()? as usize;
+    let bv = buffer_views.get(bv_i)?;
+    let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let len = bv.get("byteLength")?.as_u64()? as usize;
+    let bytes = bin.get(off..off.checked_add(len)?)?;
+    // One shared buffer per bufferView, and a cap on distinct image bytes per import.
+    let data = match view_cache.get(&bv_i) {
+        Some(d) => Arc::clone(d),
+        None => {
+            *budget = budget.checked_sub(bytes.len())?;
+            let d = Arc::new(bytes.to_vec());
+            view_cache.insert(bv_i, Arc::clone(&d));
+            d
+        }
+    };
+    let mime = img
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| sniff_image_mime(bytes).to_string());
+    let name = img.get("name").and_then(|v| v.as_str()).unwrap_or("texture").to_string();
+    let t = Texture { name, mime, data };
+    cache.insert(src, t.clone());
+    Some(t)
+}
+
+/// Guess an image MIME type from its magic bytes.
+pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 /// Expand a GPU batch before the ordinary world-space mesh import and welding steps.
 fn gpu_instance_matrices(
     extension: &Value,
@@ -437,6 +556,9 @@ fn is_helper_node(name: &str) -> bool {
     })
 }
 
+/// (mesh, instance world matrix, node, name, node world matrix without any GPU instance transform)
+type MeshInstance<'a> = (usize, [[f64; 4]; 4], usize, Option<&'a str>, [[f64; 4]; 4]);
+
 fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
@@ -506,7 +628,7 @@ fn read_glb_geometry(
     let mats_arr = gltf.get("materials").and_then(|v| v.as_array());
 
     // Build node world transforms -> (mesh_idx, world_matrix) starting from active scene roots
-    let mut mesh_instances = Vec::new();
+    let mut mesh_instances: Vec<MeshInstance<'_>> = Vec::new();
     let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let active_scene = gltf
         .get("scenes")
@@ -572,10 +694,10 @@ fn read_glb_geometry(
                 if let Some(ext) = nodes[ni]["extensions"].get("EXT_mesh_gpu_instancing") {
                     let remaining = MAX_GLB_MESH_INSTANCES - mesh_instances.len();
                     for transform in gpu_instance_matrices(ext, accessors, buffer_views, bin, remaining)? {
-                        mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), name));
+                        mesh_instances.push((mesh_idx, mat4_mul(&world, &transform), ni, name, world));
                     }
                 } else {
-                    mesh_instances.push((mesh_idx, world, name));
+                    mesh_instances.push((mesh_idx, world, ni, name, world));
                 }
             }
             if let Some(ch) = nodes[ni].get("children").and_then(|v| v.as_array()) {
@@ -594,7 +716,7 @@ fn read_glb_geometry(
             return Err("selected GLB scene contains no triangle meshes".into());
         }
         for (i, mesh) in meshes_arr.iter().enumerate() {
-            mesh_instances.push((i, mat4_identity(), mesh.get("name").and_then(Value::as_str)));
+            mesh_instances.push((i, mat4_identity(), usize::MAX, mesh.get("name").and_then(Value::as_str), mat4_identity()));
         }
     }
 
@@ -602,18 +724,75 @@ fn read_glb_geometry(
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    let mut tex_cache: HashMap<usize, Texture> = HashMap::new();
+    let mut view_cache: HashMap<usize, Arc<Vec<u8>>> = HashMap::new();
+    let mut tex_budget: usize = MAX_IMPORT_BYTES;
+    let mut any_normals = false;
+
+    // Rigged or animated files keep their node hierarchy, joints and clips. Skinned instances bind
+    // through their skin; other mesh instances bind rigidly to their own node. Separate parts are
+    // static geometry, so they skip the rig.
+    let non_empty = |k: &str| gltf.get(k).and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+    let mut rig = if !separate_parts && (non_empty("skins") || non_empty("animations")) {
+        Some(crate::skin::read_rig(&gltf, accessors, buffer_views, bin)?)
+    } else {
+        None
+    };
+    let mut vbind: Vec<([u16; 4], [f32; 4])> = Vec::new();
 
     let mut parts = Vec::new();
     let mut names = HashSet::new();
     let mut face_count = 0;
     let mut vertex_count = 0;
-    for (mesh_idx, world_m, name) in mesh_instances {
+    for (mesh_idx, world_m, node_idx, name, node_world) in mesh_instances {
         if separate_parts && name.is_some_and(is_helper_node) {
             continue;
         }
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
         let flip_winding = mat4_det3(&world_m) < 0.0;
+        // This instance's joint-table entries: (skin joints local -> global, rigid entry).
+        let mut joint_map: Vec<u16> = Vec::new();
+        let mut rigid_joint: u16 = 0;
+        if let Some(rig) = rig.as_mut() {
+            let w_inv = crate::skin::mat_inverse(&world_m).unwrap_or(crate::skin::IDENTITY);
+            let mut push = |node: usize, ibm: crate::skin::Mat4| -> Result<u16, String> {
+                if rig.joints.len() >= u16::MAX as usize {
+                    return Err("GLB has too many joints".into());
+                }
+                rig.joints.push((node, crate::skin::mat_mul(&ibm, &w_inv)));
+                Ok((rig.joints.len() - 1) as u16)
+            };
+            let skin_def = gltf
+                .get("nodes")
+                .and_then(|n| n.get(node_idx))
+                .and_then(|n| n.get("skin"))
+                .and_then(|v| v.as_u64())
+                .and_then(|si| gltf.get("skins").and_then(|s| s.get(si as usize)));
+            if let Some(sk) = skin_def {
+                let joints: Vec<usize> = sk.get("joints").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|j| j.as_u64().map(|x| x as usize)).collect()).unwrap_or_default();
+                let ibms = match sk.get("inverseBindMatrices").and_then(|v| v.as_u64()).and_then(|i| accessors.get(i as usize)) {
+                    Some(acc) => crate::skin::read_floats(acc, buffer_views, bin, 16)?,
+                    None => Vec::new(),
+                };
+                for (k, &jn) in joints.iter().enumerate() {
+                    if jn >= rig.nodes.len() {
+                        return Err("GLB skin joint index out of range".into());
+                    }
+                    let ibm = match ibms.get(k * 16..k * 16 + 16) {
+                        Some(c) => crate::skin::mat_from_gltf(&c.iter().map(|&x| x as f64).collect::<Vec<_>>()),
+                        None => crate::skin::IDENTITY,
+                    };
+                    joint_map.push(push(jn, ibm)?);
+                }
+            }
+            // Unskinned geometry follows its own node rigidly.
+            let unskinned = |p: &Value| p.get("attributes").and_then(|a| a.get("JOINTS_0")).is_none();
+            if joint_map.is_empty() || prims.iter().any(unskinned) {
+                let n_inv = crate::skin::mat_inverse(&node_world).unwrap_or(crate::skin::IDENTITY);
+                rigid_joint = push(node_idx, crate::skin::mat_mul(&n_inv, &world_m))?;
+            }
+        }
         for prim in prims {
             // Mode defaults to 4 (TRIANGLES)
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
@@ -657,6 +836,27 @@ fn read_glb_geometry(
                 return Err(format!("GLB POSITION vertex count ({pos_count}) exceeds budget"));
             }
 
+            // Per-vertex skin influences of this primitive, mapped to the global joint table.
+            let attr = |k: &str| prim.get("attributes").and_then(|a| a.get(k)).and_then(|v| v.as_u64()).and_then(|i| accessors.get(i as usize));
+            let local_bind: Option<(Vec<[u16; 4]>, Vec<f32>)> = match (rig.is_some() && !joint_map.is_empty(), attr("JOINTS_0"), attr("WEIGHTS_0")) {
+                (true, Some(ja), Some(wa)) => {
+                    let j = crate::skin::read_joints(ja, buffer_views, bin)?;
+                    let w = crate::skin::read_floats(wa, buffer_views, bin, 4)?;
+                    if j.len() != pos_count || w.len() != pos_count * 4 {
+                        return Err("GLB JOINTS_0/WEIGHTS_0 count differs from POSITION count".into());
+                    }
+                    Some((j, w))
+                }
+                _ => None,
+            };
+            let binding = |i: usize| -> ([u16; 4], [f32; 4]) {
+                match &local_bind {
+                    Some((j, w)) => crate::skin::normalize_influences(
+                        (0..4).filter_map(|k| joint_map.get(j[i][k] as usize).map(|&g| (g, w[i * 4 + k]))).collect(),
+                    ),
+                    None => ([rigid_joint, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]),
+                }
+            };
             if separate_parts {
                 vertex_count += pos_count;
                 if vertex_count > MAX_IMPORT_FACES * 3 {
@@ -694,11 +894,32 @@ fn read_glb_geometry(
             }
             let quant = *weld_quant.get_or_insert_with(|| weld_quant_from_aabb(&prim_bb));
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
-            for wp in world_pts {
+            for (i, wp) in world_pts.into_iter().enumerate() {
                 let vi = *weld.entry(weld_key_q(wp, quant)).or_insert_with(|| out.add_vert(wp));
+                if rig.is_some() && vi == vbind.len() {
+                    vbind.push(binding(i));
+                }
                 local_v.push(vi);
             }
 
+            let local_uv: Option<Vec<[f32; 2]>> = match prim
+                .get("attributes")
+                .and_then(|a| a.get("TEXCOORD_0"))
+                .and_then(|v| v.as_u64())
+            {
+                Some(uv_i) => {
+                    let uv_acc = accessors.get(uv_i as usize).ok_or("GLB TEXCOORD_0 accessor OOB")?;
+                    let uvs = read_vec2_accessor(uv_acc, buffer_views, bin)?;
+                    if uvs.len() != pos_count {
+                        return Err("GLB TEXCOORD_0 count differs from POSITION count".into());
+                    }
+                    Some(uvs)
+                }
+                None => None,
+            };
+            if prim.get("attributes").and_then(|a| a.get("NORMAL")).is_some() {
+                any_normals = true;
+            }
             // Optional per-vertex COLOR_0 (glTF 2.0 linear VEC3/VEC4 in FLOAT/UNSIGNED_SHORT/UNSIGNED_BYTE)
             let local_colors: Option<Vec<[f32; 4]>> = if let Some(col_acc_i) =
                 prim.get("attributes").and_then(|a| a.get("COLOR_0")).and_then(|v| v.as_u64())
@@ -830,6 +1051,8 @@ fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
+                    let base_color_tex = read_texture(pbr.and_then(|p| p.get("baseColorTexture")), &gltf, buffer_views, bin, &mut tex_cache, &mut view_cache, &mut tex_budget);
+                    let emissive_tex = read_texture(mval.get("emissiveTexture"), &gltf, buffer_views, bin, &mut tex_cache, &mut view_cache, &mut tex_budget);
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -841,6 +1064,8 @@ fn read_glb_geometry(
                         transmission,
                         ior,
                         double_sided,
+                        base_color_tex,
+                        emissive_tex,
                     });
                     mat_map.insert(mi, slot);
                     Some(slot)
@@ -895,20 +1120,24 @@ fn read_glb_geometry(
                 if face_count >= MAX_IMPORT_FACES {
                     return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
-                let tri = [local_v[tri_local[0]], local_v[tri_local[1]], local_v[tri_local[2]]];
-                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    let (ordered, col_ord) = if flip_winding {
-                        ([tri[0], tri[2], tri[1]], [tri_local[0], tri_local[2], tri_local[1]])
-                    } else {
-                        ([tri[0], tri[1], tri[2]], [tri_local[0], tri_local[1], tri_local[2]])
-                    };
+                let ordered = if flip_winding {
+                    [tri_local[0], tri_local[2], tri_local[1]]
+                } else {
+                    [tri_local[0], tri_local[1], tri_local[2]]
+                };
+                let w = ordered.map(|ix| local_v[ix]);
+                if w[0] != w[1] && w[1] != w[2] && w[2] != w[0] {
                     face_count += 1;
-                    let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
+                    let fi = out.add_face(SmallVec::from_slice(&w), 0, Some("imported"));
                     if let Some(slot) = mat_slot {
                         out.faces[fi].mat_id = slot;
                     }
+                    if let Some(uvs) = &local_uv {
+                        // glTF's V points down; Sculta keeps UVs V-up (the GLB writer flips back).
+                        out.faces[fi].uvs = ordered.iter().map(|&ix| [uvs[ix][0], 1.0 - uvs[ix][1]]).collect();
+                    }
                     if let Some(ref cols) = local_colors {
-                        out.faces[fi].colors = vec![cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]];
+                        out.faces[fi].colors = ordered.iter().map(|&ix| cols[ix]).collect();
                     }
                 }
             }
@@ -923,6 +1152,10 @@ fn read_glb_geometry(
                     unique = format!("{base}_{suffix}");
                     suffix += 1;
                 }
+                if any_normals {
+                    out.smooth_angle_deg = Some(IMPORT_SMOOTH_ANGLE_DEG);
+                    out.weighted_normals = true;
+                }
                 drop_unused_default_slot(&mut out);
                 ensure_outward_winding_if_closed(&mut out);
                 parts.push((unique, std::mem::take(&mut out)));
@@ -932,9 +1165,28 @@ fn read_glb_geometry(
             weld.clear();
             weld_quant = None;
             mat_map.clear();
+            any_normals = false;
         }
     }
     if !separate_parts && !out.faces.is_empty() {
+        if any_normals {
+            // Authored glTF art ships smooth vertex normals; keep it smooth-shaded (with hard edges
+            // above the angle) instead of faceting it on re-export.
+            out.smooth_angle_deg = Some(IMPORT_SMOOTH_ANGLE_DEG);
+            out.weighted_normals = true;
+        }
+        if let Some(rig) = rig {
+            if vbind.len() == out.verts.len() {
+                let (root, bind_fix) = if convert_yup { (crate::skin::YUP_TO_ZUP, crate::skin::ZUP_TO_YUP) } else { (crate::skin::IDENTITY, crate::skin::IDENTITY) };
+                out.skin = Some(Box::new(crate::skin::Skin {
+                    rig: Arc::new(rig),
+                    root,
+                    bind_fix,
+                    joints: vbind.iter().map(|b| b.0).collect(),
+                    weights: vbind.iter().map(|b| b.1).collect(),
+                }));
+            }
+        }
         drop_unused_default_slot(&mut out);
         ensure_outward_winding_if_closed(&mut out);
         parts.push((String::new(), out));

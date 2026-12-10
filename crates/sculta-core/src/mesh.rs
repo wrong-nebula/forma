@@ -6,8 +6,24 @@ use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub type LineageId = u64;
+
+/// An encoded texture image (PNG, JPEG or WebP bytes), shared cheaply between mesh copies.
+#[derive(Debug, Clone)]
+pub struct Texture {
+    pub name: String,
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub mime: String,
+    pub data: Arc<Vec<u8>>,
+}
+
+impl PartialEq for Texture {
+    fn eq(&self, other: &Self) -> bool {
+        self.mime == other.mime && (Arc::ptr_eq(&self.data, &other.data) || self.data == other.data)
+    }
+}
 
 /// An immutable semantic face tag. Clones share one allocation, so copying a mesh does not copy
 /// every face's tag strings. Serialized as a plain string.
@@ -123,7 +139,8 @@ pub struct Material {
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
-    /// Display sRGB emissive color `[r, g, b]` in `0.0..=1.0` (all zeros = non-emissive).
+    /// Display sRGB emissive color `[r, g, b]` in `0.0..=1.0` (all zeros = non-emissive);
+    /// multiplies `emissive_tex` when present.
     #[serde(default)]
     pub emissive: [f32; 3],
     /// Emissive intensity multiplier (`>= 0.0`, default `1.0`; emits `KHR_materials_emissive_strength` when `!= 1.0`).
@@ -138,6 +155,12 @@ pub struct Material {
     /// Render both sides of faces (emits glTF `doubleSided: true`).
     #[serde(default)]
     pub double_sided: bool,
+    /// glTF `baseColorTexture` (sampled with face-corner `uvs`).
+    #[serde(skip)]
+    pub base_color_tex: Option<Texture>,
+    /// glTF `emissiveTexture` (sampled with face-corner `uvs`).
+    #[serde(skip)]
+    pub emissive_tex: Option<Texture>,
 }
 
 impl Default for Material {
@@ -152,6 +175,8 @@ impl Default for Material {
             transmission: 0.0,
             ior: 1.5,
             double_sided: false,
+            base_color_tex: None,
+            emissive_tex: None,
         }
     }
 }
@@ -323,6 +348,10 @@ pub struct PolyMesh {
     #[serde(default)]
     pub surfaces: Vec<AnalyticSurface>,
     next_lineage: LineageId,
+    /// Skeleton binding for rigged imports (joints, weights and animation clips); boxed to keep
+    /// `PolyMesh` small.
+    #[serde(skip)]
+    pub skin: Option<Box<crate::skin::Skin>>,
     /// Geometry fingerprint (see [`PolyMesh::geometry_fingerprint`]) of the state in which this
     /// mesh was last proven free of self-intersections. Any later edit of `verts` or of a face's
     /// vertex list changes the fingerprint and so voids the certificate automatically; it is
@@ -390,6 +419,7 @@ impl PolyMesh {
             pivot: None,
             surfaces: Vec::new(),
             next_lineage: 1,
+            skin: None,
             si_cert: None,
             manifold_cert: None,
         }
@@ -802,6 +832,61 @@ impl PolyMesh {
         }
     }
 
+    /// Recolour and/or light up the faces chosen by `sel`. Each affected material is copied, keeping
+    /// its textures (a recolour sets the base-colour factor, which tints a texture), and `emissive`
+    /// becomes a uniform glow on the copy. Returns how many faces changed.
+    /// Turn unlit-looking materials (an emissive texture over no base-colour texture, as image-to-3D
+    /// tools such as Rodin export) into lit PBR ones: the emissive texture becomes the base-colour
+    /// texture over a white factor, emission is cleared, and metallic/roughness are set.
+    /// Returns how many materials changed; others are left as they are.
+    pub fn make_lit(&mut self, metallic: f32, roughness: f32) -> usize {
+        let mut n = 0;
+        for m in &mut self.materials {
+            if m.base_color_tex.is_some() || m.emissive_tex.is_none() {
+                continue;
+            }
+            m.base_color_tex = m.emissive_tex.take();
+            m.color = [1.0, 1.0, 1.0, m.color[3]];
+            m.emissive = [0.0; 3];
+            m.metallic = metallic;
+            m.roughness = roughness;
+            n += 1;
+        }
+        n
+    }
+
+    pub fn paint(&mut self, sel: &PaintSelect, color: Option<[f32; 3]>, emissive: Option<([f32; 3], f32)>) -> usize {
+        if self.materials.is_empty() {
+            self.materials.push(Material::default());
+        }
+        let picked: Vec<usize> = (0..self.faces.len()).filter(|&fi| sel.matches(self, fi)).collect();
+        let mut remap: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+        for &fi in &picked {
+            let old = self.faces[fi].mat_id.min(self.materials.len() as u16 - 1);
+            let new = match remap.get(&old) {
+                Some(&n) => n,
+                None => {
+                    let mut m = self.materials[old as usize].clone();
+                    m.name = format!("{}_paint", m.name);
+                    if let Some(c) = color {
+                        m.color = [c[0], c[1], c[2], m.color[3]];
+                    }
+                    if let Some((e, strength)) = emissive {
+                        // Display sRGB colour and a separate strength, as `mat()` stores them.
+                        m.emissive = e.map(|c| c.clamp(0.0, 1.0));
+                        m.emissive_strength = strength.max(0.0);
+                        m.emissive_tex = None;
+                    }
+                    let n = self.add_material(m);
+                    remap.insert(old, n);
+                    n
+                }
+            };
+            self.faces[fi].mat_id = new;
+        }
+        picked.len()
+    }
+
     pub fn alloc_lineage(&mut self) -> LineageId {
         let id = self.next_lineage;
         self.next_lineage += 1;
@@ -1088,6 +1173,9 @@ impl PolyMesh {
         for v in &mut self.verts {
             *v += delta;
         }
+        if let Some(s) = &mut self.skin {
+            s.transform(&crate::skin::affine_of(|p| p + delta));
+        }
         for s in &mut self.surfaces {
             *s = s.translated(delta);
         }
@@ -1101,6 +1189,9 @@ impl PolyMesh {
             v.x *= s.x;
             v.y *= s.y;
             v.z *= s.z;
+        }
+        if let Some(sk) = &mut self.skin {
+            sk.transform(&crate::skin::affine_of(|p| Vec3::new(p.x * s.x, p.y * s.y, p.z * s.z)));
         }
         if !self.surfaces.is_empty() {
             let mut valid = Vec::with_capacity(self.surfaces.len());
@@ -1143,6 +1234,9 @@ impl PolyMesh {
         let m = Vec3::euler_xyz_deg_matrix(rx, ry, rz);
         for v in &mut self.verts {
             *v = v.mul_mat3(&m);
+        }
+        if let Some(s) = &mut self.skin {
+            s.transform(&crate::skin::affine_of(|p| p.mul_mat3(&m)));
         }
         for s in &mut self.surfaces {
             *s = s.rotated_mat3(&m);
@@ -1520,6 +1614,46 @@ fn point_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -
     let s2 = (c.0 - b.0) * (p.1 - b.1) - (c.1 - b.1) * (p.0 - b.0);
     let s3 = (a.0 - c.0) * (p.1 - c.1) - (a.1 - c.1) * (p.0 - c.0);
     s1 >= -1e-12 && s2 >= -1e-12 && s3 >= -1e-12
+}
+
+/// Which faces [`PolyMesh::paint`] changes: a face is chosen when every given test passes.
+#[derive(Debug, Clone, Default)]
+pub struct PaintSelect {
+    /// World box (min, max) that must contain the face centroid.
+    pub bbox: Option<(Vec3, Vec3)>,
+    /// UV rectangle (min, max) that must contain the face's mean UV (glTF convention, v down).
+    pub uv: Option<([f32; 2], [f32; 2])>,
+    /// Semantic tag the face must carry.
+    pub tag: Option<String>,
+}
+
+impl PaintSelect {
+    fn matches(&self, m: &PolyMesh, fi: usize) -> bool {
+        let f = &m.faces[fi];
+        if let Some(t) = &self.tag {
+            if !f.has_tag(t) {
+                return false;
+            }
+        }
+        if let Some((lo, hi)) = self.bbox {
+            let c = m.face_centroid(fi);
+            if c.x < lo.x || c.y < lo.y || c.z < lo.z || c.x > hi.x || c.y > hi.y || c.z > hi.z {
+                return false;
+            }
+        }
+        if let Some((lo, hi)) = self.uv {
+            if f.uvs.is_empty() || f.uvs.len() != f.verts.len() {
+                return false;
+            }
+            let n = f.uvs.len() as f32;
+            // Stored UVs are V-up; the rectangle is given in glTF's v-down convention.
+            let (u, v) = (f.uvs.iter().map(|t| t[0]).sum::<f32>() / n, 1.0 - f.uvs.iter().map(|t| t[1]).sum::<f32>() / n);
+            if u < lo[0] || v < lo[1] || u > hi[0] || v > hi[1] {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]

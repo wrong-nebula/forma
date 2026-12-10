@@ -109,7 +109,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene"],
+                        "enum": ["deform", "curves", "uv", "normals", "remesh", "scene", "render"],
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
@@ -140,7 +140,7 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso, or a camera: \"yaw=45 pitch=55\"" }
                 }
             }
         }
@@ -237,6 +237,14 @@ fn export_single_path(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    let camera = view.contains('=') || view.starts_with("ortho") || view.starts_with("persp");
+    if ext == "png" && camera {
+        let t0 = Instant::now();
+        let (bytes, warn) = render_camera(scene, part, is_scene, view, Some(size as u32), &path).map_err(|e| format!("ERR: {e}"))?;
+        scene.mark_rendered();
+        let msg = format!("OK rendered camera view '{p}' [{:.0}ms]{warn}", t0.elapsed().as_secs_f64() * 1000.0);
+        return Ok((msg, Some(bytes)));
+    }
     if is_scene {
         if ext == "png" {
             let t0 = Instant::now();
@@ -558,6 +566,58 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
             "ERR: unknown tool '{other}' (valid: eval, inspect, tx, export)"
         )),
     }
+}
+
+/// One-camera render for `export(path="x.png", view="key=value ...")`: the CLI's camera flags
+/// without dashes, plus `clip=NAME`, `t=SECONDS` and `in_place=true` for rigged parts.
+fn render_camera(scene: &Scene, part: Option<&str>, all_parts: bool, view: &str, size: Option<u32>, path: &std::path::Path) -> Result<(Vec<u8>, String), String> {
+    use sculta_core::view::{png_bytes, render_view, ViewOpts};
+    let mut opts = ViewOpts::default();
+    if let Some(s) = size {
+        opts.set_opt("size", &s.to_string())?;
+    }
+    let (mut clip, mut t, mut in_place) = (None, None, false);
+    for tok in view.split_whitespace() {
+        let (k, v) = tok.split_once('=').unwrap_or((tok, ""));
+        match (k.trim_start_matches("--"), v) {
+            ("ortho" | "persp", "") => opts.set_opt("camera", k)?,
+            ("clip", v) => clip = Some(v.to_string()),
+            ("t" | "time", v) => t = Some(v.parse::<f64>().map_err(|_| format!("t expects seconds, got '{v}'"))?),
+            ("in_place" | "in-place", v) => in_place = v.is_empty() || v == "true" || v == "1",
+            (k, v) => opts.set_opt(k, v)?,
+        }
+    }
+    let names: Vec<Option<String>> = if all_parts {
+        scene.part_names().into_iter().map(Some).collect()
+    } else {
+        vec![part.map(str::to_string)]
+    };
+    let posing = clip.is_some() || t.is_some();
+    let mut meshes = Vec::with_capacity(names.len());
+    let mut any_rig = false;
+    for name in &names {
+        let mesh = scene.merged_mesh(name.as_deref()).map_err(|e| e.to_string())?;
+        any_rig |= mesh.skin.is_some();
+        let mesh = match &mesh.skin {
+            Some(skin) if posing => {
+                let ci = match &clip {
+                    Some(n) => Some(skin.rig.clip_index(n).ok_or_else(|| format!("no clip matching '{n}'"))?),
+                    None => (!skin.rig.clips.is_empty()).then_some(0),
+                };
+                sculta_core::skin::posed(&mesh, ci, t.unwrap_or(0.0), in_place)?
+            }
+            _ => mesh,
+        };
+        meshes.push(mesh);
+    }
+    if posing && !any_rig {
+        return Err("clip/t given but no part has a rig".into());
+    }
+    let refs: Vec<&sculta_core::PolyMesh> = meshes.iter().collect();
+    let (img, warns) = render_view(&refs, &opts)?;
+    let bytes = png_bytes(&img);
+    std::fs::write(path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok((bytes, warns.iter().map(|w| format!("\nWARN: {w}")).collect()))
 }
 
 fn tool_call_content(res: ToolCallResult) -> (Vec<Value>, bool) {
@@ -941,7 +1001,7 @@ mod tests {
         let topic_prop = &inspect["inputSchema"]["properties"]["topic"];
         assert_eq!(
             topic_prop["enum"],
-            json!(["deform", "curves", "uv", "normals", "remesh", "scene"])
+            json!(["deform", "curves", "uv", "normals", "remesh", "scene", "render"])
         );
         assert!(topic_prop["description"].as_str().is_some());
 
@@ -1217,7 +1277,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let log_file = tmp_dir.join("fuzz_session.jsonl");
         let views = ["quad", "front", "back", "right", "left", "top", "iso"];
-        let topics = ["deform", "curves", "uv", "remesh", "scene"];
+        let topics = ["deform", "curves", "uv", "remesh", "scene", "render"];
 
         let mut rng: u64 = 0x5A6E_4721_CAFE_BEEF;
         let mut next_u64 = || -> u64 {

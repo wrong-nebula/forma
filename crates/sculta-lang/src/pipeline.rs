@@ -577,7 +577,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
-    "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "group",
+    "solidify", "deform", "unwrap", "uv", "vcolor", "bake_color", "remesh", "bisect", "pivot", "textures", "paint", "lit", "reweight", "group",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -688,7 +688,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
 
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     Some(match op_name {
-        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
+        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at", "cap", "cap_at"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
@@ -716,11 +716,15 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "faces",
             "tag",
         ],
-        "mirror" => &["axis", "union"],
+        "mirror" => &["axis", "union", "keep"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
         "smooth" => &["angle", "weighted"],
+        "textures" | "tex" => &["max", "format", "quality", "q"],
+        "paint" => &["color", "emissive", "strength", "box", "uv", "faces", "tag"],
+        "lit" => &["metallic", "roughness"],
+        "reweight" => &["joint", "box", "amount"],
         "pivot" => &["mode", "at"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
@@ -2032,9 +2036,9 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "mat" | "material" | "color"
+            | "mat" | "material" | "color" | "paint" | "lit" | "reweight"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot" => {
+            | "unwrap" | "uv" | "vcolor" | "bake_color" | "remesh" | "bisect" | "pivot" | "textures" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -2539,6 +2543,43 @@ impl<'a> Parser<'a> {
                 placements.len()
             ));
         }
+        use sculta_core::texbool::CapStyle;
+        let cap = match (kw.get("cap"), kw.get("cap_at")) {
+            (Some(_), Some(_)) => return Err(format!("{ctx}: give cap= or cap_at=, not both")),
+            (None, Some(p)) => CapStyle::At(p.as_vec3(&ctx)?),
+            (Some(Val::Str(s)), None) => match s.as_str() {
+                "nearest" => CapStyle::Nearest,
+                "auto" => CapStyle::Auto,
+                _ => return Err(format!("{ctx}: cap must be (r,g,b), \"nearest\" or \"auto\"")),
+            },
+            (Some(c), None) => {
+                let c = c.as_vec3(&ctx)?;
+                CapStyle::Color([c.x as f32, c.y as f32, c.z as f32])
+            }
+            (None, None) => CapStyle::Auto,
+        };
+        // A UV-mapped part keeps its UVs and materials through the textured boolean; it carries
+        // no certificates forward, so the next check runs in full.
+        if sculta_core::texbool::has_uvs(&mesh) {
+            let tools: Vec<PolyMesh> = placements
+                .iter()
+                .flat_map(|&p| {
+                    others.iter().map(move |o| {
+                        let mut inst = o.clone();
+                        if p.len_sq() > 1e-12 {
+                            inst.translate(p);
+                        }
+                        inst
+                    })
+                })
+                .collect();
+            if tools.is_empty() {
+                return Ok((Arc::unwrap_or_clone(mesh), known_certs.unwrap_or((false, false))));
+            }
+            let out = sculta_core::texbool::textured_boolean(&mesh, &tools, kind, None, op_id, &cap)
+                .map_err(|e| format!("{ctx}: {e}"))?;
+            return Ok((out, (false, false)));
+        }
         if placements.len() * others.len() > 1 {
             let tools: Vec<PolyMesh> = placements
                 .iter()
@@ -2822,6 +2863,7 @@ impl<'a> Parser<'a> {
                     transmission: transmission.clamp(0.0, 1.0),
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
+                    ..Default::default()
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -2864,6 +2906,14 @@ impl<'a> Parser<'a> {
             "mirror" => {
                 let ax = pos.first().or_else(|| kw.get("axis")).ok_or(format!("{ctx}: missing axis"))?.as_str(&ctx)?
                     .chars().next().ok_or_else(|| format!("{ctx}: invalid axis '' (use x, y, z)"))?;
+                if let Some(k) = kw.get("keep") {
+                    let neg = match k.as_str(&ctx)? {
+                        "neg" | "-" | "negative" => true,
+                        "pos" | "+" | "positive" => false,
+                        other => return Err(format!("{ctx}: keep must be \"neg\" or \"pos\", got {other:?}")),
+                    };
+                    return sculta_core::texbool::mirror_keep(&mesh, ax, neg, op_id).map_err(|e| format!("{ctx}: {e}"));
+                }
                 let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 sculta_core::ops::mirror_mesh(&mesh, ax, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
@@ -2889,6 +2939,66 @@ impl<'a> Parser<'a> {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
                 let target_faces = kw.get("faces").or_else(|| kw.get("target_faces")).map(|v| v.as_num(&ctx)).transpose()?.map(|x| x.max(4.0) as usize);
                 sculta_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "textures" | "tex" => {
+                let max = kw.get("max").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1024.0);
+                let format = kw.get("format").map(|v| v.as_str(&ctx)).transpose()?;
+                let quality = kw.get("quality").or_else(|| kw.get("q")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(85.0);
+                sculta_core::texture::resize_mesh_textures(&mut mesh, max.clamp(1.0, 16384.0) as u32, format, quality as f32)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "paint" => {
+                let ends = |v: &Val| -> Result<(Vec3, Vec3), String> {
+                    let pts = v.as_vec3_list(&ctx)?;
+                    if pts.len() != 2 {
+                        return Err(format!("{ctx}: box expects [(x0,y0,z0), (x1,y1,z1)]"));
+                    }
+                    Ok((pts[0].min(pts[1]), pts[0].max(pts[1])))
+                };
+                let bbox = kw.get("box").map(ends).transpose()?;
+                let uv = match kw.get("uv") {
+                    Some(v) => match v.as_vec2_list(&ctx)?.as_slice() {
+                        [(u0, v0), (u1, v1)] => Some((
+                            [u0.min(*u1) as f32, v0.min(*v1) as f32],
+                            [u0.max(*u1) as f32, v0.max(*v1) as f32],
+                        )),
+                        _ => return Err(format!("{ctx}: uv expects [(u0,v0), (u1,v1)]")),
+                    },
+                    None => None,
+                };
+                let tag = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx).map(str::to_string)).transpose()?;
+                if bbox.is_none() && uv.is_none() && tag.is_none() {
+                    return Err(format!("{ctx}: choose faces with box=, uv= and/or faces="));
+                }
+                let rgb = |v: &Val| v.as_vec3(&ctx).map(|c| [c.x as f32, c.y as f32, c.z as f32]);
+                let color = kw.get("color").or_else(|| pos.first()).map(rgb).transpose()?;
+                let strength = kw.get("strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                let emissive = kw.get("emissive").map(rgb).transpose()?.map(|e| (e, strength));
+                if color.is_none() && emissive.is_none() {
+                    return Err(format!("{ctx}: give color=(r,g,b) and/or emissive=(r,g,b)"));
+                }
+                let n = mesh.paint(&sculta_core::PaintSelect { bbox, uv, tag }, color, emissive);
+                if n == 0 {
+                    return Err(format!("{ctx}: the selection matched no faces"));
+                }
+                Ok(mesh)
+            }
+            "reweight" => {
+                let joint = kw.get("joint").or_else(|| pos.first()).ok_or(format!("{ctx}: missing joint=\"name\""))?.as_str(&ctx)?.to_string();
+                let pts = kw.get("box").ok_or(format!("{ctx}: missing box=[(x0,y0,z0), (x1,y1,z1)]"))?.as_vec3_list(&ctx)?;
+                let [a, b] = pts[..] else { return Err(format!("{ctx}: box expects [(x0,y0,z0), (x1,y1,z1)]")) };
+                let amount = kw.get("amount").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                sculta_core::skin::reweight(&mut mesh, a.min(b), a.max(b), &joint, amount).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "lit" => {
+                let metallic = kw.get("metallic").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                let roughness = kw.get("roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.9).clamp(0.0, 1.0) as f32;
+                if mesh.make_lit(metallic, roughness) == 0 {
+                    return Err(format!("{ctx}: no material has an emissive texture without a base-colour texture (nothing to light)"));
+                }
+                Ok(mesh)
             }
             "smooth" => {
                 let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);

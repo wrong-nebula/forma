@@ -11,7 +11,7 @@ name = "sculta-server"
 path = "src/main.rs"
 
 [dependencies]
-sculta-core = { path = "../sculta-core" }
+sculta-core = { path = "../sculta-core", features = ["webp-lossy"] }
 sculta-lang = { path = "../sculta-lang" }
 serde_json = "1"
 
