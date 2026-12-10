@@ -589,6 +589,18 @@ impl Scene {
             .map_err(SceneError::OpFailed)
     }
 
+    /// Transport the selected or last part's polygon mesh to the host Blender bridge.
+    pub fn export_part_blend_source(&self, part: Option<&str>) -> Result<Vec<u8>, SceneError> {
+        if let Some(name) = part.or_else(|| self.last_part_name()) {
+            let mesh = self.get_part(name)?;
+            return crate::blend::part_source_bytes(mesh, name, self.unit, &self.export_settings)
+                .map_err(SceneError::OpFailed);
+        }
+        let mesh = self.merged_scene_mesh()?;
+        crate::blend::part_source_bytes(&mesh, "sculta_mesh", self.unit, &self.export_settings)
+            .map_err(SceneError::OpFailed)
+    }
+
     /// Export ALL named scene parts and lightweight instances as a hierarchical glTF 2.0 `.glb`
     /// with automatic O(V) structural/geometric deduplication.
     pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
@@ -599,6 +611,25 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances with explicit `GlbSceneOptions`
     /// (including opt-in `EXT_mesh_gpu_instancing` via the quantized `int4` packaging policy).
     pub fn export_scene_glb_bytes_with_options(&self, opts: GlbSceneOptions) -> Result<Vec<u8>, SceneError> {
+        // Deduplication re-derives each node's transform from a shared prototype, which would move
+        // the node origin off the pivot that was asked for, so a scene that uses pivots keeps one
+        // mesh per part. Explicit `inst(...)` instances still share their prototype.
+        let mut opts = opts;
+        if self.export_settings.pivot != crate::mesh::Pivot::Origin || self.parts.values().any(|e| e.mesh.pivot.is_some()) {
+            opts.deduplicate = false;
+        }
+        let glb = self.with_prepared_export_nodes(|nodes| {
+            crate::export::write_scene_glb_bytes_with_options(nodes, self.unit, opts)
+        }).map_err(SceneError::OpFailed)?;
+        let extras: Vec<(&str, serde_json::Value)> = self
+            .parts
+            .iter()
+            .map(|(name, entry)| (name.as_str(), self.node_extras(&entry.mesh, &entry.inv)))
+            .collect();
+        crate::export_opts::add_glb_provenance(&glb, self.unit, &extras).map_err(SceneError::OpFailed)
+    }
+
+    fn with_prepared_export_nodes<T>(&self, export: impl FnOnce(&[SceneExportNode<'_>]) -> T) -> T {
         // Each part is written relative to its pivot (its own, else the scene default) and its node
         // is moved there, so world placement is unchanged. Instances keep their prototype's origin.
         let prepared: Vec<(Arc<PolyMesh>, crate::math::Vec3)> = self
@@ -627,21 +658,7 @@ impl Scene {
                 });
             }
         }
-        // Deduplication re-derives each node's transform from a shared prototype, which would move
-        // the node origin off the pivot that was asked for, so a scene that uses pivots keeps one
-        // mesh per part. Explicit `inst(...)` instances still share their prototype.
-        let mut opts = opts;
-        if self.export_settings.pivot != crate::mesh::Pivot::Origin || self.parts.values().any(|e| e.mesh.pivot.is_some()) {
-            opts.deduplicate = false;
-        }
-        let glb = crate::export::write_scene_glb_bytes_with_options(&nodes, self.unit, opts)
-            .map_err(SceneError::OpFailed)?;
-        let extras: Vec<(&str, serde_json::Value)> = self
-            .parts
-            .iter()
-            .map(|(name, entry)| (name.as_str(), self.node_extras(&entry.mesh, &entry.inv)))
-            .collect();
-        crate::export_opts::add_glb_provenance(&glb, self.unit, &extras).map_err(SceneError::OpFailed)
+        export(&nodes)
     }
 
     /// Iterate named parts followed by lightweight instances, including each world placement.
@@ -723,6 +740,9 @@ impl Scene {
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         match ext.trim_start_matches('.').to_lowercase().as_str() {
             "glb" => self.export_scene_glb_bytes(true),
+            "blend-source" => self
+                .with_prepared_export_nodes(|nodes| crate::blend::scene_source_bytes(nodes, self.unit))
+                .map_err(SceneError::OpFailed),
             "obj" => {
                 let meshes = self.collect_scene_meshes()?;
                 let refs: Vec<(&str, &PolyMesh)> = meshes
@@ -774,8 +794,8 @@ impl Scene {
             .unwrap_or_default();
         match ext.as_str() {
             "blend" => {
-                let bytes = self.export_scene_glb_bytes(true)?;
-                crate::export::write_blend_from_glb_bytes(&bytes, path)
+                let bytes = self.export_scene_bytes("blend-source")?;
+                crate::export::write_blend_from_source_bytes(&bytes, path)
                     .map_err(SceneError::OpFailed)?;
                 let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
                 Ok(len)

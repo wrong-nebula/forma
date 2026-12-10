@@ -132,7 +132,7 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | 3D Manufacturing Format | `.3mf` | No | Yes (`--out`, `--scene`) | Declares `model/@unit` | Ready for modern 3D-printing slicers; supports multi-object `--scene` / `scene: true`. |
 | PNG preview | `.png` | No | Yes (`--render`, `sculta render`) | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views `front\|back\|right\|left\|top\|iso`); supports `--scene` / `scene: true`. |
 | SVG blueprint | `.svg` | No | Yes (`--draw`, `sculta draw`) | Dimensioned in model units | 3-view orthographic engineering drawing; supports `--scene` / `scene: true`. |
-| Blender scene | `.blend` | No | Yes (CLI & MCP via local Blender bridge) | Scaled to meters via `.glb` bridge | Export-only: invokes a local Blender executable (`BLENDER_BIN` or `blender` on `PATH`) to import Sculta's `.glb` and save `.blend`; Sculta does not read existing `.blend` files. |
+| Blender scene | `.blend` | No | Yes (CLI & MCP via local Blender bridge) | Scaled to meters | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`) to create editable polygon meshes with shared vertices, material assignments, and per-corner UVs. Dissolves safe coplanar edges while retaining splits around holes. Supports `--scene` / `scene: true`. |
 | Autodesk FBX | `.fbx` | No | No | — | Not supported directly; convert to or from `.glb` in Blender or your DCC tool. |
 
 ### What survives a `.glb` import → export round trip

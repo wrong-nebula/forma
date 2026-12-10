@@ -710,6 +710,53 @@ section(flange, 0.0)
   );
   console.log("PASS 5/5: MCP stdio server bin/sculta-mcp.mjs (fused eval+out, auto-lint, DAG provenance, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log, native parity, #144/#168/#171)");
 
+  // Run the real Blender bridge only when a Blender executable is configured.
+  if (process.env.BLENDER_BIN) {
+    const blendPath = join(tmp, "editable.blend");
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--scene", "--out", blendPath], {
+      input: `
+units("mm")
+pivot("base")
+flat()
+plate = box(120, 80, 6, z0=0)
+  | cut(cyl(4.5, 20), at=[(-40, 0, 0), (40, 0, 0)])
+  | mat("gunmetal", color=(0.35, 0.37, 0.40)) | group("Assembly/Panels")
+reference = box(3, 4, 5, at=(75, 0, 0), z0=8) | unwrap()
+  | vcolor(low=(0.2,0.25,0.3), high=(0.7,0.75,0.8)) | group("Assembly/Reference")
+`,
+    });
+    execFileSync(process.env.BLENDER_BIN, [
+      "--background", blendPath, "--python-exit-code", "1", "--python-expr",
+      `
+import bmesh, bpy, math
+
+plate = bpy.data.objects["plate"]
+reference = bpy.data.objects["reference"]
+assert len(reference.data.polygons) == 6
+assert all(len(face.vertices) == 4 for face in reference.data.polygons)
+assert len(reference.data.uv_layers) == 1
+assert reference.data.color_attributes["Color"].domain == "CORNER"
+assert len(reference.data.color_attributes["Color"].data) == 24
+assert all(math.isclose(a, b, abs_tol=1e-7) for a, b in zip(reference.location, (0.075, 0, 0.008)))
+assert all(not face.use_smooth for face in reference.data.polygons)
+assert plate.data.materials[0].name == "gunmetal"
+assert plate.users_collection[0].name == "Panels"
+assert all(math.isclose(a, b, abs_tol=1e-7)
+           for a, b in zip(plate.dimensions, (0.120, 0.080, 0.006)))
+
+bm = bmesh.new()
+try:
+    bm.from_mesh(plate.data)
+    assert all(edge.is_manifold and edge.is_contiguous for edge in bm.edges)
+    assert len(bm.verts) - len(bm.edges) + len(bm.faces) == -2  # two through-holes
+    assert any(len(face.verts) > 4 for face in bm.faces)
+finally:
+    bm.free()
+`,
+    ]);
+    console.log("PASS: editable Blender scene retains polygons, holes, UVs, materials, grouping, and scale");
+  }
+
   // 6. Opt-in --root confinement: refuse writes/loads outside the root (all-or-nothing), follow symlinks (including dangling)
   const rootDir = join(tmp, "root");
   const outsideDir = join(tmp, "outside");
@@ -758,7 +805,7 @@ section(flange, 0.0)
   const fakeBlender = join(tmp, "fake-blender.cjs");
   writeFileSync(
     fakeBlender,
-    "#!/usr/bin/env node\nconst m = process.argv.at(-1).match(/save_as_mainfile\\(filepath=(\".*\")\\)/);\nrequire(\"fs\").writeFileSync(JSON.parse(m[1]), \"BLEND\");\n",
+    "#!/usr/bin/env node\nrequire(\"fs\").writeFileSync(process.argv.at(-1), \"BLEND\");\n",
     { mode: 0o755 }
   );
   const blendReqs = [

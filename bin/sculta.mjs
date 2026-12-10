@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { loadSculta } from "../lib/index.mjs";
-import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { writeBlendFromSourceBytes } from "./blend-bridge.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -248,12 +248,12 @@ async function main() {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
       if (exportScene) {
         if (ext === "blend") {
-          await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), outPath);
+          await writeBlendFromSourceBytes(session.exportSceneBytes("blend-source"), outPath);
         } else {
           await writeFile(outPath, session.exportSceneBytes(ext));
         }
       } else if (ext === "blend") {
-        await writeBlendFromGlbBytes(session.exportBytes("glb"), outPath);
+        await writeBlendFromSourceBytes(session.exportBytes("blend-source"), outPath);
       } else {
         await writeFile(outPath, session.exportBytes(ext));
       }

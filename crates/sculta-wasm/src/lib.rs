@@ -517,8 +517,13 @@ pub unsafe extern "C" fn sculta_session_export(
         let Some(scene) = s.sessions.get_mut(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        if ext == "glb" {
-            return match scene.export_part_glb_bytes(part_opt.as_deref()) {
+        if ext == "glb" || ext == "blend-source" {
+            let bytes = if ext == "glb" {
+                scene.export_part_glb_bytes(part_opt.as_deref())
+            } else {
+                scene.export_part_blend_source(part_opt.as_deref())
+            };
+            return match bytes {
                 Ok(bytes) => {
                     scene.mark_exported();
                     s.set_ok_bytes(bytes)

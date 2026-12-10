@@ -2156,6 +2156,21 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: Unit) -> Re
 /// `/Applications/Blender.app/Contents/MacOS/Blender`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
+    run_blender_bridge(
+        glb_bytes,
+        out,
+        "glb",
+        "import bpy, sys; src, dst = sys.argv[-2:]; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=src); bpy.ops.wm.save_as_mainfile(filepath=dst)",
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_blend_from_source_bytes(source: &[u8], out: &Path) -> Result<(), String> {
+    run_blender_bridge(source, out, "json", include_str!("../../../bin/blend-import.py"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_blender_bridge(bytes: &[u8], out: &Path, extension: &str, script: &str) -> Result<(), String> {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2176,21 +2191,12 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     }
 
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "sculta_blend_bridge_{}_{}.glb",
+    let tmp_source = std::env::temp_dir().join(format!(
+        "sculta_blend_bridge_{}_{seq}.{extension}",
         std::process::id(),
-        seq
     ));
-    std::fs::write(&tmp_glb, glb_bytes)
-        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
-
-    let py = format!(
-        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-         bpy.ops.import_scene.gltf(filepath={:?}); \
-         bpy.ops.wm.save_as_mainfile(filepath={:?})",
-        tmp_glb.to_string_lossy(),
-        abs_out.to_string_lossy()
-    );
+    std::fs::write(&tmp_source, bytes)
+        .map_err(|e| format!("write Blender source {}: {e}", tmp_source.display()))?;
 
     let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
         Ok(v) if !v.trim().is_empty() => vec![v],
@@ -2220,7 +2226,12 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     let mut result = None;
     for bin in &candidates {
         match Command::new(bin)
-            .args(["--background", "--factory-startup", "--python-expr", &py])
+            .args([
+                "--background", "--factory-startup", "--python-exit-code", "1",
+                "--python-expr", script, "--",
+            ])
+            .arg(&tmp_source)
+            .arg(&abs_out)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2231,7 +2242,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
                     match child.try_wait() {
                         Ok(Some(_)) => {
                             let output = child.wait_with_output().map_err(|e| {
-                                let _ = std::fs::remove_file(&tmp_glb);
+                                let _ = std::fs::remove_file(&tmp_source);
                                 format!("failed to read Blender bridge output ({bin}): {e}")
                             })?;
                             result = Some((bin.as_str(), output));
@@ -2241,7 +2252,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
                             if start.elapsed() >= timeout {
                                 let _ = child.kill();
                                 let _ = child.wait();
-                                let _ = std::fs::remove_file(&tmp_glb);
+                                let _ = std::fs::remove_file(&tmp_source);
                                 return Err(format!(
                                     "Blender .blend export timed out after {timeout_secs}s ({bin})"
                                 ));
@@ -2251,7 +2262,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
                         Err(e) => {
                             let _ = child.kill();
                             let _ = child.wait();
-                            let _ = std::fs::remove_file(&tmp_glb);
+                            let _ = std::fs::remove_file(&tmp_source);
                             return Err(format!("failed waiting on Blender bridge ({bin}): {e}"));
                         }
                     }
@@ -2263,12 +2274,12 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
                 continue;
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp_glb);
+                let _ = std::fs::remove_file(&tmp_source);
                 return Err(format!("failed to invoke Blender bridge ({bin}): {e}"));
             }
         }
     }
-    let _ = std::fs::remove_file(&tmp_glb);
+    let _ = std::fs::remove_file(&tmp_source);
 
     let Some((bin, output)) = result else {
         let tried = candidates.join(", ");
@@ -2294,8 +2305,13 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
 /// Export a PolyMesh to a Blender `.blend` file via the optional Blender CLI bridge.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
-    let glb_bytes = write_glb_bytes_with_unit(mesh, true, unit)?;
-    write_blend_from_glb_bytes(&glb_bytes, path)
+    write_named_blend(mesh, path, unit, "sculta_mesh")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_named_blend(mesh: &PolyMesh, path: &Path, unit: Unit, name: &str) -> Result<(), String> {
+    let bytes = crate::blend::part_source_bytes(mesh, name, unit, &crate::export_opts::ExportSettings::default())?;
+    write_blend_from_source_bytes(&bytes, path)
 }
 
 /// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp, and .blend on native),
@@ -2328,7 +2344,7 @@ pub(crate) fn export_mesh_with_name(
         "3mf" => write_3mf_with_unit(mesh, path, unit),
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
         #[cfg(not(target_arch = "wasm32"))]
-        "blend" => write_blend_with_unit(mesh, path, unit),
+        "blend" => write_named_blend(mesh, path, unit, name),
         _ => {
             #[cfg(not(target_arch = "wasm32"))]
             let supported = ".glb, .obj, .stl, .3mf, .step, .blend";

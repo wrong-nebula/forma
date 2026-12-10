@@ -75,7 +75,7 @@ pub fn effective_pivot(mesh: &PolyMesh, settings: &ExportSettings) -> Vec3 {
 
 /// The mesh to write for a part and where its node goes: geometry moved so the pivot sits at the
 /// origin, with the effective smoothing set. `None` when the part can be written as it is.
-fn prepare_mesh(mesh: &PolyMesh, settings: &ExportSettings) -> Option<(PolyMesh, Vec3)> {
+pub(crate) fn prepare_mesh(mesh: &PolyMesh, settings: &ExportSettings) -> Option<(PolyMesh, Vec3)> {
     let pivot = effective_pivot(mesh, settings);
     let (angle, weighted) = effective_smoothing(mesh, settings);
     let moved = pivot.x.abs() > 1e-12 || pivot.y.abs() > 1e-12 || pivot.z.abs() > 1e-12;
@@ -231,7 +231,10 @@ pub fn export_mesh_with_options_named(mesh: &PolyMesh, path: &Path, opts: &GlbOp
             std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
         }
         #[cfg(not(target_arch = "wasm32"))]
-        "blend" => crate::export::write_blend_from_glb_bytes(&write_glb_bytes_opts(mesh, opts)?, path),
+        "blend" => {
+            let bytes = crate::blend::part_source_bytes(mesh, name, opts.unit, &opts.settings)?;
+            crate::export::write_blend_from_source_bytes(&bytes, path)
+        }
         _ => export_mesh_with_unit(mesh, path, opts.unit),
     }
 }

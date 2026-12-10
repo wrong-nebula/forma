@@ -12,7 +12,7 @@ import { delimiter, dirname, extname, isAbsolute, join, parse, sep } from "node:
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
-import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
+import { writeBlendFromSourceBytes } from "./blend-bridge.mjs";
 
 const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
@@ -294,7 +294,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
       ];
     }
     if (ext === "blend") {
-      await writeBlendFromGlbBytes(session.exportSceneBytes("glb"), p);
+      await writeBlendFromSourceBytes(session.exportSceneBytes("blend-source"), p);
       const byteLen = (await stat(p)).size;
       return [`OK exported multi-node scene '${p}' (${byteLen} bytes, parts=${partsCount})`, null];
     }
@@ -314,7 +314,7 @@ async function exportSinglePath(session, p, { part, isScene, size, view }) {
     return [`OK rendered ${w}x${h} ${view} preview '${p}' [${ms.toFixed(2)}ms]`, bytes];
   }
   if (ext === "blend") {
-    await writeBlendFromGlbBytes(session.exportBytes("glb", { part }), p);
+    await writeBlendFromSourceBytes(session.exportBytes("blend-source", { part }), p);
   } else {
     const writtenBytes = session.exportBytes(ext, { part, size });
     await writeFile(p, writtenBytes);
