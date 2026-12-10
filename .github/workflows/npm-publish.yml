@@ -25,6 +25,8 @@ jobs:
       - name: Build and optimize wasm/sculta.wasm from source
         run: npm run build:wasm && ls -lh wasm/sculta.wasm
       - run: npm test
+      - name: Smoke-test the installable tarball
+        run: npm run test:pack
       - run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
