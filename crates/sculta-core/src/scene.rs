@@ -3,7 +3,9 @@
 
 use crate::boolean::{boolean_op_certified, BoolOp, OverlapCheck};
 use crate::export_opts::{export_mesh_with_options, export_mesh_with_options_named, write_glb_bytes_opts_named, ExportSettings, GlbOptions};
-use crate::features::{extract_features, MeshFeatures};
+use crate::features::{
+    extract_features_with_cached_wall, wall_thickness_only, MeshFeatures, WallThicknessReport,
+};
 use crate::instancing::{GlbSceneOptions, SceneExportNode, Trs};
 use crate::invariants::{DisplayVolume, MeshInvariants};
 use crate::math::{Aabb, Vec3};
@@ -44,6 +46,7 @@ struct CachedPart {
     overlap: OnceLock<OverlapCheck>,
     self_ix: OnceLock<OverlapCheck>,
     features: OnceLock<MeshFeatures>,
+    wall: OnceLock<Option<WallThicknessReport>>,
 }
 
 impl CachedPart {
@@ -69,11 +72,23 @@ impl CachedPart {
             overlap: overlap_cell,
             self_ix: self_ix_cell,
             features: OnceLock::new(),
+            wall: OnceLock::new(),
         }
     }
 
     fn features(&self) -> &MeshFeatures {
-        self.features.get_or_init(|| extract_features(&self.mesh))
+        let cached_wall = self.wall.get().cloned();
+        self.features
+            .get_or_init(|| extract_features_with_cached_wall(&self.mesh, cached_wall))
+    }
+
+    fn wall_thickness(&self) -> Option<&WallThicknessReport> {
+        if let Some(features) = self.features.get() {
+            return features.wall_thickness.as_ref();
+        }
+        self.wall
+            .get_or_init(|| wall_thickness_only(&self.mesh))
+            .as_ref()
     }
 
     fn overlap_check(&self) -> OverlapCheck {
@@ -95,7 +110,6 @@ impl CachedPart {
         })
     }
 }
-
 /// Lightweight scene-graph instance sharing an immutable `Arc<PolyMesh>` prototype with a TRS transform.
 #[derive(Debug, Clone)]
 pub struct SceneInstance {
@@ -128,6 +142,7 @@ struct SceneSnapshot {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
+    instance_walls: BTreeMap<String, Arc<OnceLock<Option<WallThicknessReport>>>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     last_modified: Option<String>,
@@ -168,6 +183,7 @@ pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
     part_groups: BTreeMap<String, String>,
     instances: BTreeMap<String, Vec<SceneInstance>>,
+    instance_walls: BTreeMap<String, Arc<OnceLock<Option<WallThicknessReport>>>>,
     scalars: BTreeMap<String, f64>,
     consumed_operands: BTreeSet<String>,
     last_modified: Option<String>,
@@ -215,6 +231,7 @@ impl Scene {
             parts: BTreeMap::new(),
             part_groups: BTreeMap::new(),
             instances: BTreeMap::new(),
+            instance_walls: BTreeMap::new(),
             scalars: BTreeMap::new(),
             consumed_operands: BTreeSet::new(),
             last_modified: None,
@@ -831,6 +848,7 @@ impl Scene {
             parts: self.parts.clone(),
             part_groups: self.part_groups.clone(),
             instances: self.instances.clone(),
+            instance_walls: self.instance_walls.clone(),
             scalars: self.scalars.clone(),
             consumed_operands: self.consumed_operands.clone(),
             last_modified: self.last_modified.clone(),
@@ -845,6 +863,7 @@ impl Scene {
         self.parts = snap.parts;
         self.part_groups = snap.part_groups;
         self.instances = snap.instances;
+        self.instance_walls = snap.instance_walls;
         self.scalars = snap.scalars;
         self.consumed_operands = snap.consumed_operands;
         self.last_modified = snap.last_modified;
@@ -1209,6 +1228,7 @@ impl Scene {
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
         let removed_part = self.parts.remove(name).is_some();
         let removed_inst = self.instances.remove(name).is_some();
+        self.instance_walls.remove(name);
         self.part_groups.remove(name);
         self.consumed_operands.remove(name);
         if removed_part || removed_inst {
@@ -1314,6 +1334,8 @@ impl Scene {
                 group: clean_group.clone(),
             })
             .collect();
+        self.instance_walls
+            .insert(name.clone(), Arc::new(OnceLock::new()));
         self.instances.insert(name, entries);
         self.revision += 1;
         Ok(count)
@@ -1818,7 +1840,9 @@ impl Scene {
 
     /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
     pub fn lint(&self, opts: crate::invariants::LintOptions) -> crate::invariants::LintReport {
-        use crate::invariants::{lint_part_invariants, LintFinding, LintReport, LintSeverity};
+        use crate::invariants::{
+            lint_part_invariants_with_wall, LintFinding, LintReport, LintSeverity,
+        };
         use crate::spatial::{classify_contact, ContactKind, PartContact};
 
         let mut findings: Vec<LintFinding> = Vec::new();
@@ -1832,7 +1856,20 @@ impl Scene {
         let total_parts = active_parts.len();
         let total_objs = total_parts + self.instances.len();
         for &(name, entry) in &active_parts {
-            lint_part_invariants(name, &entry.inv, total_objs, opts, &mut findings);
+            let wall = if entry.inv.is_valid_solid() {
+                entry.wall_thickness()
+            } else {
+                None
+            };
+            lint_part_invariants_with_wall(
+                name,
+                &entry.inv,
+                total_objs,
+                opts,
+                wall,
+                wall,
+                &mut findings,
+            );
             if entry.inv.is_valid_solid() {
                 if entry.overlap_check() == OverlapCheck::Overlap {
                     findings.push(LintFinding {
@@ -1857,7 +1894,40 @@ impl Scene {
         for (inst_name, list) in &self.instances {
             if let Some(first) = list.first() {
                 let inv = MeshInvariants::compute(&first.mesh);
-                lint_part_invariants(inst_name, &inv, total_objs, opts, &mut findings);
+                let prototype_wall = if inv.is_valid_solid() {
+                    self.instance_walls
+                        .get(inst_name)
+                        .and_then(|cache| {
+                            cache
+                                .get_or_init(|| wall_thickness_only(&first.mesh))
+                                .clone()
+                        })
+                        .or_else(|| wall_thickness_only(&first.mesh))
+                } else {
+                    None
+                };
+                let absolute_wall = if inv.is_valid_solid() && opts.min_wall.is_some() {
+                    list.iter()
+                        .filter_map(|instance| {
+                            if instance.trs.has_scale() {
+                                wall_thickness_only(&instance.trs.transform_mesh(&first.mesh))
+                            } else {
+                                prototype_wall.clone()
+                            }
+                        })
+                        .min_by(|a, b| a.p01.total_cmp(&b.p01))
+                } else {
+                    None
+                };
+                lint_part_invariants_with_wall(
+                    inst_name,
+                    &inv,
+                    total_objs,
+                    opts,
+                    prototype_wall.as_ref(),
+                    absolute_wall.as_ref(),
+                    &mut findings,
+                );
                 if inv.is_valid_solid() {
                     let overlap = if inv.components > 1 {
                         crate::boolean::check_overlapping_components(&first.mesh)
@@ -2069,6 +2139,102 @@ mod tests {
     }
 
     #[test]
+    fn lint_caches_wall_only_and_reuses_full_features() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let entry = Arc::clone(s.parts.get("a").unwrap());
+        assert!(entry.wall.get().is_none());
+        s.lint(crate::invariants::LintOptions::default());
+        assert!(entry.wall.get().is_some());
+        let first = entry.wall_thickness().expect("wall thickness").p01;
+        s.lint(crate::invariants::LintOptions::default());
+        assert_eq!(entry.wall_thickness().expect("wall thickness").p01, first);
+        let features = entry.features();
+        assert_eq!(
+            features
+                .wall_thickness
+                .as_ref()
+                .expect("wall thickness")
+                .p01,
+            first
+        );
+        assert!(entry.wall.get().is_some());
+
+        let mut full = Scene::new();
+        full.strict_manifold = true;
+        full.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let full_entry = Arc::clone(full.parts.get("a").unwrap());
+        let features = full_entry.features();
+        let expected = features
+            .wall_thickness
+            .as_ref()
+            .expect("wall thickness")
+            .p01;
+        full.lint(crate::invariants::LintOptions::default());
+        assert!(full_entry.wall.get().is_none());
+        assert_eq!(
+            full_entry.wall_thickness().expect("wall thickness").p01,
+            expected
+        );
+    }
+
+    #[test]
+    fn instance_lint_caches_wall_thickness() {
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        scene
+            .add_instances(
+                "g",
+                primitives::make_box(2.0, 2.0, 2.0, 1),
+                vec![Trs::IDENTITY],
+                None,
+            )
+            .unwrap();
+        let cache = Arc::clone(scene.instance_walls.get("g").unwrap());
+        assert!(cache.get().is_none());
+        scene.lint(crate::invariants::LintOptions::default());
+        assert!(cache.get().is_some());
+        let first = cache.get().unwrap().as_ref().unwrap().p01;
+        scene.lint(crate::invariants::LintOptions::default());
+        assert_eq!(cache.get().unwrap().as_ref().unwrap().p01, first);
+    }
+
+    #[test]
+    fn invalid_solids_do_not_measure_or_cache_wall_thickness() {
+        let mut mesh = primitives::make_box(2.0, 2.0, 2.0, 1);
+        mesh.faces.pop();
+        let inv = MeshInvariants::compute(&mesh);
+        let certs = mesh.certificates();
+        let entry = Arc::new(CachedPart::new(Arc::new(mesh), inv, certs, None, None));
+        let mut scene = Scene::new();
+        scene.parts.insert("open".into(), Arc::clone(&entry));
+        let report = scene.lint(crate::invariants::LintOptions::default());
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "INVALID_SOLID"));
+        assert!(entry.wall.get().is_none());
+    }
+
+    #[test]
+    fn wall_cache_follows_part_replacement_and_rollback() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        s.add_box("a", 2.0, 2.0, 2.0, Vec3::ZERO).unwrap();
+        let original = Arc::clone(s.parts.get("a").unwrap());
+        s.checkpoint("v1");
+        s.add_box("a", 4.0, 4.0, 4.0, Vec3::ZERO).unwrap();
+        let replacement = Arc::clone(s.parts.get("a").unwrap());
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(replacement.wall.get().is_none());
+        s.lint(crate::invariants::LintOptions::default());
+        assert!(replacement.wall.get().is_some());
+        s.rollback("v1").unwrap();
+        assert!(Arc::ptr_eq(&original, s.parts.get("a").unwrap()));
+        assert!(original.wall.get().is_none());
+    }
+    #[test]
     fn linear_operator_invariance_and_scene_lint_hardening() {
         // 1. Negative-determinant Trs::transform_mesh preserves outward winding & positive signed volume
         let base = primitives::make_box(2.0, 3.0, 4.0, 1);
@@ -2084,7 +2250,7 @@ mod tests {
 
         // 2. Axis-aligned box wall-thickness extraction (zero-direction ray_hits_aabb NaN safety)
         //    and ULP-safe interpolated wall_p01 on <100-face meshes
-        let feats = extract_features(&base);
+        let feats = crate::features::extract_features(&base);
         let wt = feats.wall_thickness.expect("box should report wall thickness");
         assert!(wt.min.is_finite() && (wt.min - 2.0).abs() < 1e-4, "wt={wt:?}");
         assert!(wt.p01 >= wt.min && wt.p01 <= wt.median && (wt.median - 3.0).abs() < 1e-4);

@@ -38,8 +38,8 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--min-wall LEN] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--min-wall LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
@@ -61,6 +61,8 @@ fn print_help() {
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units (default: 5e-4 * scene diagonal)\n\
+           --min-wall LEN       Absolute minimum measured wall p01 in model units (default: disabled;\n\
+                                 faceted curved walls can measure slightly below their nominal thickness)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
@@ -269,6 +271,7 @@ fn main() {
     let mut lint_profile = LintProfile::General;
     let mut include_raw_box = false;
     let mut contact_tolerance: Option<f64> = None;
+    let mut min_wall: Option<f64> = None;
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
@@ -425,6 +428,23 @@ fn main() {
                 }
                 i += 2;
             }
+            "--min-wall" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --min-wall requires a length in model units");
+                    process::exit(2);
+                }
+                match args[i + 1].parse::<f64>() {
+                    Ok(wall) if wall.is_finite() && wall > 0.0 => min_wall = Some(wall),
+                    _ => {
+                        eprintln!(
+                            "ERR: --min-wall must be a positive finite length (got '{}')",
+                            args[i + 1]
+                        );
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--report-disjoint" => {
                 report_disjoint = true;
                 i += 1;
@@ -472,6 +492,10 @@ fn main() {
         }
     }
 
+    if min_wall.is_some() && !critique {
+        eprintln!("ERR: --min-wall requires `sculta lint`, `--critique`, or `--profile`");
+        process::exit(2);
+    }
     if is_render_cmd && render_path.is_none() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
@@ -587,6 +611,7 @@ fn main() {
                 let mut opts = LintOptions::for_profile(lint_profile);
                 opts.include_raw_box = include_raw_box;
                 opts.contact_tolerance = contact_tolerance;
+                opts.min_wall = min_wall;
                 opts.report_disjoint = report_disjoint;
                 Some(scene.lint(opts))
             } else {

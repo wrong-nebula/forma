@@ -570,8 +570,11 @@ fn default_sheet_aspect_max() -> f64 {
 /// Configuration for deterministic Layer A craftsmanship lint (`sculta lint` / `--critique`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct LintOptions {
-    /// Minimum `(2 * vol / area) / bbox_diag` ratio before flagging paper-thin walls (default `0.005`).
+    /// Minimum local `wall_p01 / bbox_diag` ratio before flagging paper-thin walls (default `0.005`).
     pub wall_proxy_min: f64,
+    /// Optional absolute `wall_p01` floor in model units (default `None`).
+    #[serde(default)]
+    pub min_wall: Option<f64>,
     /// Maximum `max_dim / min_dim` ratio for 1D rods/needles (`mid_dim < 3 * min_dim`, default `45.0`).
     pub aspect_max: f64,
     /// Maximum `max_dim / min_dim` ratio for 2D flat sheets/panels/PCBs (`mid_dim >= 3 * min_dim`, default `200.0`).
@@ -603,6 +606,7 @@ impl LintOptions {
             LintProfile::General => Self::default(),
             LintProfile::Mechanical => Self {
                 wall_proxy_min: 0.005,
+                min_wall: None,
                 aspect_max: 25.0,
                 sheet_aspect_max: 100.0,
                 degen_ratio_max: 0.005,
@@ -614,6 +618,7 @@ impl LintOptions {
             },
             LintProfile::Print => Self {
                 wall_proxy_min: 0.01,
+                min_wall: None,
                 aspect_max: 20.0,
                 sheet_aspect_max: 80.0,
                 degen_ratio_max: 0.005,
@@ -631,6 +636,7 @@ impl Default for LintOptions {
     fn default() -> Self {
         Self {
             wall_proxy_min: 0.005,
+            min_wall: None,
             aspect_max: 45.0,
             sheet_aspect_max: default_sheet_aspect_max(),
             degen_ratio_max: 0.005,
@@ -719,12 +725,25 @@ impl LintReport {
     }
 }
 
-/// Evaluate per-part deterministic craftsmanship checks (zero ML weights, <1 ms).
+/// Invariant-only compatibility entry point. Without mesh access it keeps the legacy
+/// `wall_proxy` THIN_WALL fallback; use `Scene::lint` for measured local `p01` checks.
 pub fn lint_part_invariants(
     name: &str,
     inv: &MeshInvariants,
     total_parts: usize,
     opts: LintOptions,
+    out: &mut Vec<LintFinding>,
+) {
+    lint_part_invariants_with_wall(name, inv, total_parts, opts, None, None, out);
+}
+
+pub(crate) fn lint_part_invariants_with_wall(
+    name: &str,
+    inv: &MeshInvariants,
+    total_parts: usize,
+    opts: LintOptions,
+    wall: Option<&crate::features::WallThicknessReport>,
+    absolute_wall: Option<&crate::features::WallThicknessReport>,
     out: &mut Vec<LintFinding>,
 ) {
     if !inv.is_valid_solid() {
@@ -774,16 +793,52 @@ pub fn lint_part_invariants(
     dims.sort_by(|a, b| a.total_cmp(b));
     let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
     if diag > 1e-12 && inv.surface_area > 1e-18 {
-        let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;
-        if wall_proxy < opts.wall_proxy_min {
+        let measured = wall.filter(|report| report.p01.is_finite());
+        let mut violations = Vec::with_capacity(2);
+        match measured {
+            Some(report) => {
+                let relative = report.p01 / diag;
+                if relative < opts.wall_proxy_min {
+                    violations.push(format!(
+                        "p01/diag={relative:.5} < {:.5}",
+                        opts.wall_proxy_min
+                    ));
+                }
+            }
+            None => {
+                let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;
+                if wall_proxy < opts.wall_proxy_min {
+                    violations.push(format!(
+                        "wall_proxy={wall_proxy:.4} < {:.4}",
+                        opts.wall_proxy_min
+                    ));
+                }
+            }
+        }
+        if let Some(minimum) = opts.min_wall {
+            if let Some(report) = absolute_wall
+                .or(wall)
+                .filter(|report| report.p01.is_finite() && report.p01 < minimum)
+            {
+                violations.push(format!("p01={:.5} < min_wall={minimum:.5}", report.p01));
+            }
+        }
+        let message = if violations.is_empty() {
+            None
+        } else if measured.is_none() && absolute_wall.is_none() {
+            Some(format!("paper-thin geometry ({})", violations.join("; ")))
+        } else {
+            Some(format!(
+                "thin wall (diag={diag:.5}; {})",
+                violations.join("; ")
+            ))
+        };
+        if let Some(message) = message {
             out.push(LintFinding {
                 severity: LintSeverity::Warn,
                 code: "THIN_WALL".into(),
                 part: name.into(),
-                message: format!(
-                    "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4})",
-                    opts.wall_proxy_min
-                ),
+                message,
             });
         }
     }
@@ -811,5 +866,82 @@ pub fn lint_part_invariants(
             part: name.into(),
             message: "un-beveled raw 6-face CAD box (consider bevel() or feature detail)".into(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::WallThicknessReport;
+    use crate::primitives::make_box;
+
+    #[test]
+    fn missing_wall_report_keeps_the_legacy_proxy_fallback() {
+        let inv = MeshInvariants::compute(&make_box(10.0, 10.0, 0.02, 1));
+        let mut findings = Vec::new();
+        lint_part_invariants("sheet", &inv, 1, LintOptions::default(), &mut findings);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.code == "THIN_WALL")
+                .count(),
+            1
+        );
+        assert!(
+            findings[0].message.contains("wall_proxy="),
+            "{:?}",
+            findings
+        );
+    }
+
+    #[test]
+    fn measured_wall_emits_one_finding_for_both_thresholds() {
+        let inv = MeshInvariants::compute(&make_box(20.0, 20.0, 0.2, 1));
+        let wall = WallThicknessReport {
+            min: 0.2,
+            p01: 0.2,
+            median: 20.0,
+            samples: 6,
+        };
+        let mut findings = Vec::new();
+        lint_part_invariants_with_wall(
+            "plate",
+            &inv,
+            1,
+            LintOptions {
+                wall_proxy_min: 0.02,
+                min_wall: Some(0.25),
+                ..LintOptions::default()
+            },
+            Some(&wall),
+            Some(&wall),
+            &mut findings,
+        );
+        let thin: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.code == "THIN_WALL")
+            .collect();
+        assert_eq!(thin.len(), 1, "{findings:?}");
+        assert!(thin[0].message.contains("p01/diag="), "{:?}", thin[0]);
+        assert!(
+            thin[0].message.contains("min_wall=0.25000"),
+            "{:?}",
+            thin[0]
+        );
+    }
+
+    #[test]
+    fn min_wall_defaults_and_serde_stay_backward_compatible() {
+        for profile in [
+            LintProfile::General,
+            LintProfile::Mechanical,
+            LintProfile::Print,
+        ] {
+            assert_eq!(LintOptions::for_profile(profile).min_wall, None);
+        }
+        let mut value = serde_json::to_value(LintOptions::default()).unwrap();
+        value.as_object_mut().unwrap().remove("min_wall");
+        let decoded: LintOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.min_wall, None);
     }
 }

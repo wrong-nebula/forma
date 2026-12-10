@@ -160,6 +160,156 @@ fn layer_a_lint_detects_all_failure_modes() {
 }
 
 #[test]
+fn thin_wall_uses_local_p01_and_optional_absolute_threshold() {
+    let flange = eval_clean_scene("p = box(10,10,10) | add(box(30,30,0.1))");
+    let flange_report = flange.lint(LintOptions::default());
+    assert!(
+        flange_report.findings.iter().any(|f| f.code == "THIN_WALL"),
+        "local thin flange must be detected: {:?}",
+        flange_report.findings
+    );
+
+    for (name, code) in [
+        ("bulk_plus_fin", "p = box(10,10,10) | add(box(0.2,20,10))"),
+        ("plate_0.20", "p = box(20,20,0.20)"),
+        ("tube_0.20", "p = pipe(5,4.80,20,segs=48)"),
+    ] {
+        let scene = eval_clean_scene(code);
+        assert!(
+            !scene
+                .lint(LintOptions::default())
+                .findings
+                .iter()
+                .any(|f| f.code == "THIN_WALL"),
+            "{name} must stay below the scale-relative threshold"
+        );
+        let absolute = scene.lint(LintOptions {
+            min_wall: Some(0.25),
+            ..LintOptions::default()
+        });
+        assert!(
+            absolute.findings.iter().any(|f| f.code == "THIN_WALL"),
+            "{name} must trip the explicit absolute threshold: {:?}",
+            absolute.findings
+        );
+    }
+
+    for (name, code) in [
+        ("plate_0.50", "p = box(20,20,0.50)"),
+        ("tube_0.50", "p = pipe(5,4.50,20,segs=48)"),
+        ("solid_box", "p = box(10,10,10)"),
+        (
+            "thick_shell",
+            "p = box(10,10,10) | shell(1.5,open_top=true)",
+        ),
+        ("gear24", "p = gear(24,module=1,h=4,bore=2)"),
+    ] {
+        let scene = eval_clean_scene(code);
+        for opts in [
+            LintOptions::default(),
+            LintOptions {
+                min_wall: Some(0.25),
+                ..LintOptions::default()
+            },
+        ] {
+            assert!(
+                !scene
+                    .lint(opts)
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "THIN_WALL"),
+                "{name} must stay clean: {:?}",
+                scene.lint(opts).findings
+            );
+        }
+    }
+
+    let boundary = eval_clean_scene("p = box(20,20,0.20)");
+    let (_, features) = boundary.features(Some("p")).unwrap();
+    let p01 = features.wall_thickness.as_ref().unwrap().p01;
+    assert!(p01.is_finite() && p01 > 0.0, "p01={p01}");
+    assert!(!boundary
+        .lint(LintOptions {
+            min_wall: Some(p01),
+            ..LintOptions::default()
+        })
+        .findings
+        .iter()
+        .any(|f| f.code == "THIN_WALL"));
+    assert!(boundary
+        .lint(LintOptions {
+            min_wall: Some(f64::from_bits(p01.to_bits() + 1)),
+            ..LintOptions::default()
+        })
+        .findings
+        .iter()
+        .any(|f| f.code == "THIN_WALL"));
+
+    // Faceted curved walls measure slightly below their nominal radial thickness.
+    let curved = eval_clean_scene("p = pipe(5,4.80,20,segs=48)");
+    let curved_report = curved.lint(LintOptions {
+        min_wall: Some(0.2),
+        ..LintOptions::default()
+    });
+    let curved_finding = curved_report
+        .findings
+        .iter()
+        .find(|finding| finding.code == "THIN_WALL")
+        .expect("faceted 0.2 wall measures below its nominal threshold");
+    assert!(
+        curved_finding.message.contains("min_wall=0.20000"),
+        "{curved_finding:?}"
+    );
+
+    let scaled =
+        eval_clean_scene("_p = box(2,2,2)\ninst(_p, at=(0,0,0), scale=(1,1,0.05), name=\"thin\")");
+    let scaled_report = scaled.lint(LintOptions {
+        min_wall: Some(0.2),
+        ..LintOptions::default()
+    });
+    assert!(
+        scaled_report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "THIN_WALL" && finding.part == "thin"),
+        "absolute wall threshold must use transformed instance geometry: {:?}",
+        scaled_report.findings
+    );
+
+    let mixed = eval_clean_scene(
+        "_p = box(10,10,0.2)\ninst(_p, at=[(0,0,0),(5,0,0)], scale=[(1,1,1),(2,2,2)], name=\"mixed\")",
+    );
+    let mixed_report = mixed.lint(LintOptions {
+        min_wall: Some(0.3),
+        ..LintOptions::default()
+    });
+    assert!(
+        mixed_report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "THIN_WALL" && finding.part == "mixed"),
+        "absolute threshold must include unscaled siblings: {:?}",
+        mixed_report.findings
+    );
+
+    let tiny = eval_clean_scene(
+        "_p = box(2,2,2)\ninst(_p, at=(0,0,0), scale=(0.005,0.005,0.005), name=\"tiny\")",
+    );
+    let tiny_report = tiny.lint(LintOptions {
+        min_wall: Some(0.001),
+        ..LintOptions::default()
+    });
+    assert!(
+        !tiny_report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "THIN_WALL"),
+        "relative threshold must keep prototype and diagonal scales consistent: {:?}",
+        tiny_report.findings
+    );
+}
+
+#[test]
 fn contacts_cover_transformed_instances_and_large_assemblies() {
     let mut code = String::from("body=box(3,3,3,at=(5,0,0))\n_pin=box(1,1,1)\ninst(_pin, at=(5,0,0), name=\"pin\")\n");
     for i in 0..64 {

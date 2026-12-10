@@ -1300,8 +1300,130 @@ fn estimate_wall_thickness(
     })
 }
 
+struct FaceMetrics {
+    face_valid: Vec<bool>,
+    bb: Aabb,
+    size: Vec3,
+    diag: f64,
+    face_n: Vec<Vec3>,
+    face_a: Vec<f64>,
+    face_c: Vec<Vec3>,
+    surface_c: Vec<Vec3>,
+    total_area: f64,
+}
+
+impl FaceMetrics {
+    fn new(mesh: &PolyMesh) -> Option<Self> {
+        if mesh.verts.is_empty() || mesh.faces.is_empty() {
+            return None;
+        }
+        let nv = mesh.verts.len();
+        let nf = mesh.faces.len();
+        let face_valid: Vec<bool> = mesh
+            .faces
+            .iter()
+            .map(|f| {
+                f.verts.len() >= 3
+                    && f.verts
+                        .iter()
+                        .all(|&vi| vi < nv && mesh.verts[vi].is_finite())
+            })
+            .collect();
+
+        let mut bb = Aabb::empty();
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if !face_valid[fi] {
+                continue;
+            }
+            for &vi in &f.verts {
+                bb.include(mesh.verts[vi]);
+            }
+        }
+        if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return None;
+        }
+
+        let size = bb.size();
+        let diag = size.len();
+        if !diag.is_finite() || diag <= 1e-12 {
+            return None;
+        }
+
+        let face_n: Vec<Vec3> = (0..nf)
+            .map(|fi| {
+                if face_valid[fi] {
+                    mesh.face_normal(fi)
+                } else {
+                    Vec3::ZERO
+                }
+            })
+            .collect();
+        let face_a: Vec<f64> = (0..nf)
+            .map(|fi| {
+                if face_valid[fi] {
+                    mesh.face_area(fi)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let face_c: Vec<Vec3> = (0..nf)
+            .map(|fi| {
+                if face_valid[fi] {
+                    mesh.face_centroid(fi)
+                } else {
+                    Vec3::ZERO
+                }
+            })
+            .collect();
+        let total_area: f64 = face_a.iter().filter(|a| a.is_finite()).sum();
+        // Non-convex n-gons need a point that actually lies on the surface; the centroid can sit
+        // in the cavity and produce a wrong inward ray origin.
+        let surface_c: Vec<Vec3> = (0..nf)
+            .map(|fi| {
+                if face_valid[fi] && mesh.faces[fi].verts.len() > 3 {
+                    face_surface_point(mesh, fi, face_c[fi], (diag * 1e-9).max(1e-12))
+                } else {
+                    face_c[fi]
+                }
+            })
+            .collect();
+
+        Some(Self {
+            face_valid,
+            bb,
+            size,
+            diag,
+            face_n,
+            face_a,
+            face_c,
+            surface_c,
+            total_area,
+        })
+    }
+}
+
+pub(crate) fn wall_thickness_only(mesh: &PolyMesh) -> Option<WallThicknessReport> {
+    let metrics = FaceMetrics::new(mesh)?;
+    estimate_wall_thickness(
+        mesh,
+        &metrics.face_valid,
+        &metrics.face_n,
+        &metrics.face_a,
+        &metrics.surface_c,
+        metrics.total_area,
+        metrics.diag,
+    )
+}
 /// Compile compact, deterministic geometric facts from `mesh`.
 pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
+    extract_features_with_cached_wall(mesh, None)
+}
+
+pub(crate) fn extract_features_with_cached_wall(
+    mesh: &PolyMesh,
+    cached_wall: Option<Option<WallThicknessReport>>,
+) -> MeshFeatures {
     let empty = || MeshFeatures {
         bbox_min: [0.0; 3],
         bbox_max: [0.0; 3],
@@ -1314,52 +1436,33 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
         cylinders: Vec::new(),
     };
 
-    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+    let Some(FaceMetrics {
+        face_valid,
+        bb,
+        size,
+        diag,
+        face_n,
+        face_a,
+        face_c,
+        surface_c,
+        total_area,
+    }) = FaceMetrics::new(mesh)
+    else {
         return empty();
-    }
-
-    let nv = mesh.verts.len();
-    let nf = mesh.faces.len();
-    let face_valid: Vec<bool> = mesh
-        .faces
-        .iter()
-        .map(|f| f.verts.len() >= 3 && f.verts.iter().all(|&vi| vi < nv && mesh.verts[vi].is_finite()))
-        .collect();
-
-    let mut bb = Aabb::empty();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if !face_valid[fi] {
-            continue;
-        }
-        for &vi in &f.verts {
-            bb.include(mesh.verts[vi]);
-        }
-    }
-    if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
-        return empty();
-    }
-
-    let size = bb.size();
-    let diag = size.len();
-    if !diag.is_finite() || diag <= 1e-12 {
-        return empty();
-    }
-
-    let face_n: Vec<Vec3> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_normal(fi) } else { Vec3::ZERO })
-        .collect();
-    let face_a: Vec<f64> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_area(fi) } else { 0.0 })
-        .collect();
-    let face_c: Vec<Vec3> = (0..nf)
-        .map(|fi| if face_valid[fi] { mesh.face_centroid(fi) } else { Vec3::ZERO })
-        .collect();
-    let total_area: f64 = face_a.iter().filter(|a| a.is_finite()).sum();
+    };
 
     let face_adj = build_face_adjacency(mesh, &face_valid);
-    let (patches, patch_of_face) = segment_coplanar_patches(mesh, &face_n, &face_a, &face_c, &face_adj, diag);
-    let (cylinders, claimed_by_cyl) =
-        detect_cylinders(mesh, &patches, &patch_of_face, &face_adj, &face_valid, &face_c, diag);
+    let (patches, patch_of_face) =
+        segment_coplanar_patches(mesh, &face_n, &face_a, &face_c, &face_adj, diag);
+    let (cylinders, claimed_by_cyl) = detect_cylinders(
+        mesh,
+        &patches,
+        &patch_of_face,
+        &face_adj,
+        &face_valid,
+        &face_c,
+        diag,
+    );
 
     let area_floor = (total_area * 1e-5).max(1e-10);
     let mut planes: Vec<PlanarRegion> = patches
@@ -1392,18 +1495,19 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     });
     planes.truncate(16);
 
-    let surface_c: Vec<Vec3> = (0..nf)
-        .map(|fi| {
-            if face_valid[fi] && mesh.faces[fi].verts.len() > 3 {
-                face_surface_point(mesh, fi, face_c[fi], (diag * 1e-9).max(1e-12))
-            } else {
-                face_c[fi]
-            }
-        })
-        .collect();
     let symmetry = detect_symmetry(mesh, &face_valid, &face_a, &surface_c, &bb, diag);
-    let wall_thickness =
-        estimate_wall_thickness(mesh, &face_valid, &face_n, &face_a, &surface_c, total_area, diag);
+    let wall_thickness = match cached_wall {
+        Some(wall) => wall,
+        None => estimate_wall_thickness(
+            mesh,
+            &face_valid,
+            &face_n,
+            &face_a,
+            &surface_c,
+            total_area,
+            diag,
+        ),
+    };
 
     MeshFeatures {
         bbox_min: bb.min.to_array(),
@@ -1447,4 +1551,70 @@ fn exact_analytic_plane(mesh: &PolyMesh, patch: &CoplanarPatch, diag: f64) -> Op
         }
     }
     Some((n, n.dot(origin)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_box, make_pipe, make_sphere};
+
+    fn assert_same_wall(mesh: &PolyMesh) {
+        let full = extract_features(mesh).wall_thickness;
+        let only = wall_thickness_only(mesh);
+        match (full, only) {
+            (None, None) => {}
+            (Some(full), Some(only)) => {
+                assert_eq!(full.min.to_bits(), only.min.to_bits());
+                assert_eq!(full.p01.to_bits(), only.p01.to_bits());
+                assert_eq!(full.median.to_bits(), only.median.to_bits());
+                assert_eq!(full.samples, only.samples);
+            }
+            other => panic!("wall-only and full extraction diverged: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wall_only_matches_full_extraction_on_valid_meshes() {
+        let box_mesh = make_box(4.0, 2.0, 0.4, 1);
+        assert_same_wall(&box_mesh);
+        let box_wall = wall_thickness_only(&box_mesh).expect("box wall");
+        assert!((box_wall.min - 0.4).abs() < 1e-3, "{box_wall:?}");
+        assert!((box_wall.p01 - 0.4).abs() < 1e-3, "{box_wall:?}");
+
+        let pipe = make_pipe(1.0, 0.75, 2.0, 64, 1).unwrap();
+        assert_same_wall(&pipe);
+        let pipe_wall = wall_thickness_only(&pipe).expect("pipe wall");
+        assert!((pipe_wall.min - 0.25).abs() < 0.02, "{pipe_wall:?}");
+        assert!((pipe_wall.p01 - 0.25).abs() < 0.02, "{pipe_wall:?}");
+
+        assert_same_wall(&make_sphere(1.0, 24, 16, 1));
+    }
+
+    #[test]
+    fn cached_wall_replaces_the_full_measurement() {
+        let mesh = make_box(4.0, 2.0, 0.4, 1);
+        let cached = WallThicknessReport {
+            min: 0.123,
+            p01: 0.456,
+            median: 0.789,
+            samples: 7,
+        };
+        let features = extract_features_with_cached_wall(&mesh, Some(Some(cached.clone())));
+        let wall = features.wall_thickness.expect("cached wall");
+        assert_eq!(wall.min, cached.min);
+        assert_eq!(wall.p01, cached.p01);
+        assert_eq!(wall.median, cached.median);
+        assert_eq!(wall.samples, cached.samples);
+        assert!(extract_features_with_cached_wall(&mesh, Some(None))
+            .wall_thickness
+            .is_none());
+    }
+
+    #[test]
+    fn wall_only_matches_full_extraction_on_malformed_meshes() {
+        let mut mesh = make_box(2.0, 2.0, 2.0, 1);
+        mesh.verts[0] = Vec3::new(f64::NAN, 0.0, 0.0);
+        mesh.faces[0].verts[0] = mesh.verts.len() + 10;
+        assert_same_wall(&mesh);
+    }
 }

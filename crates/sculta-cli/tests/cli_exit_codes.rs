@@ -206,6 +206,58 @@ fn missing_script_serializes_error_in_json_mode() {
 }
 
 #[test]
+fn min_wall_flag_validates_and_reports() {
+    let script = "p = box(10,10,10) | add(box(0.2,20,10))\n";
+
+    let (help_code, help_stdout, help_stderr) = run_sculta(&["--help"], "");
+    assert_eq!(help_code, 0, "stderr={help_stderr}");
+    assert!(
+        help_stdout.contains("faceted curved walls"),
+        "stdout={help_stdout}"
+    );
+
+    let (default_code, default_stdout, default_stderr) = run_sculta(&["lint", "-"], script);
+    assert_eq!(default_code, 0, "stderr={default_stderr}");
+    assert!(
+        !default_stdout.contains("THIN_WALL"),
+        "stdout={default_stdout}"
+    );
+
+    let (code, stdout, stderr) = run_sculta(&["lint", "--min-wall", "0.25", "-"], script);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("THIN_WALL"), "stdout={stdout}");
+    assert!(stdout.contains("min_wall=0.25000"), "stdout={stdout}");
+
+    let (json_code, json_stdout, json_stderr) =
+        run_sculta(&["lint", "--min-wall", "0.25", "--json", "-"], script);
+    assert_eq!(json_code, 0, "stderr={json_stderr}");
+    let report: serde_json::Value = serde_json::from_str(&json_stdout).expect("valid lint JSON");
+    assert!(report["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .any(|finding| finding["code"] == "THIN_WALL"));
+
+    for args in [
+        vec!["lint", "--min-wall"],
+        vec!["lint", "--min-wall", "0"],
+        vec!["lint", "--min-wall", "-1"],
+        vec!["lint", "--min-wall", "nan"],
+        vec!["lint", "--min-wall", "inf"],
+        vec!["lint", "--min-wall", "abc"],
+        vec!["eval", "--min-wall", "0.25", "-"],
+        vec!["render", "--min-wall", "0.25", "--out", "preview.png", "-"],
+        vec!["draw", "--min-wall", "0.25", "--out", "blueprint.svg", "-"],
+    ] {
+        let (bad_code, _, bad_stderr) = run_sculta(&args, script);
+        assert_eq!(bad_code, 2, "{args:?}: stderr={bad_stderr}");
+        assert!(
+            bad_stderr.contains("--min-wall"),
+            "{args:?}: stderr={bad_stderr}"
+        );
+    }
+}
+#[test]
 fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

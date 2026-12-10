@@ -6,12 +6,14 @@
     reason = "standalone benchmark harness panics immediately on setup failure"
 )]
 
-use sculta_core::boolean::BoolOp;
+use sculta_core::boolean::{boolean_op, BoolOp};
 use sculta_core::export::write_glb_bytes;
-use sculta_core::invariants::MeshInvariants;
+use sculta_core::invariants::{LintOptions, MeshInvariants};
 use sculta_core::math::Vec3;
 use sculta_core::ops::{bevel_edges, extrude_faces, inset_faces, shell_solid, subsurf_catmull_clark};
-use sculta_core::primitives::{make_arc_tube, make_box, make_cylinder, make_revolve, make_sphere};
+use sculta_core::primitives::{
+    make_arc_tube, make_box, make_cylinder, make_gear, make_pipe, make_revolve, make_sphere,
+};
 use sculta_core::selector::{EdgeSelector, FaceSelector};
 use sculta_core::{Face, PolyMesh, Scene};
 use std::hint::black_box;
@@ -28,6 +30,142 @@ fn bench_us<F: FnMut()>(iters: usize, mut f: F) -> f64 {
     }
     times.sort_by(|a, b| a.total_cmp(b));
     times[times.len() / 2]
+}
+
+fn lint_scene(mesh: PolyMesh) -> Scene {
+    let mut scene = Scene::new();
+    scene.set_part("p", mesh).unwrap();
+    scene
+}
+
+fn bench_lint_case(name: &str, mesh: &PolyMesh) {
+    let opts = LintOptions::default();
+    let mut cold = Vec::new();
+    for _ in 0..6 {
+        let scene = lint_scene(mesh.clone());
+        let start = Instant::now();
+        let report = scene.lint(opts);
+        cold.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(report
+            .findings
+            .iter()
+            .all(|finding| finding.code != "INVALID_SOLID"));
+    }
+    cold.sort_by(f64::total_cmp);
+
+    let scene = lint_scene(mesh.clone());
+    let mut warm = Vec::new();
+    for iteration in 0..6 {
+        let start = Instant::now();
+        let report = scene.lint(opts);
+        if iteration > 0 {
+            warm.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(report
+            .findings
+            .iter()
+            .all(|finding| finding.code != "INVALID_SOLID"));
+    }
+    warm.sort_by(f64::total_cmp);
+
+    scene.features(Some("p")).unwrap();
+    let mut full_cache = Vec::new();
+    for iteration in 0..6 {
+        let start = Instant::now();
+        let report = scene.lint(opts);
+        if iteration > 0 {
+            full_cache.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(report
+            .findings
+            .iter()
+            .all(|finding| finding.code != "INVALID_SOLID"));
+    }
+    full_cache.sort_by(f64::total_cmp);
+
+    let cold_median = cold[cold.len() / 2];
+    assert!(
+        cold_median < 5.0,
+        "{name}: cold lint {cold_median:.4}ms exceeds Layer A budget"
+    );
+    println!(
+        "  {name:24} cold={cold_median:.4}ms warm={:.4}ms full_cache={:.4}ms",
+        warm[warm.len() / 2],
+        full_cache[full_cache.len() / 2]
+    );
+}
+
+fn bench_instance_lint_case(name: &str, mesh: &PolyMesh) {
+    let opts = LintOptions::default();
+    let mut cold = Vec::new();
+    for _ in 0..6 {
+        let mut scene = Scene::new();
+        scene
+            .add_instances(
+                "g",
+                mesh.clone(),
+                vec![sculta_core::instancing::Trs::IDENTITY],
+                None,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let report = scene.lint(opts);
+        cold.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(report
+            .findings
+            .iter()
+            .all(|finding| finding.code != "INVALID_SOLID"));
+    }
+    cold.sort_by(f64::total_cmp);
+
+    let mut scene = Scene::new();
+    scene
+        .add_instances(
+            "g",
+            mesh.clone(),
+            vec![sculta_core::instancing::Trs::IDENTITY],
+            None,
+        )
+        .unwrap();
+    let mut warm = Vec::new();
+    for iteration in 0..6 {
+        let start = Instant::now();
+        let report = scene.lint(opts);
+        if iteration > 0 {
+            warm.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert!(report
+            .findings
+            .iter()
+            .all(|finding| finding.code != "INVALID_SOLID"));
+    }
+    warm.sort_by(f64::total_cmp);
+    let cold_median = cold[cold.len() / 2];
+    assert!(
+        cold_median < 5.0,
+        "{name}: cold lint {cold_median:.4}ms exceeds Layer A budget"
+    );
+    println!(
+        "  {name:24} cold={cold_median:.4}ms warm={:.4}ms",
+        warm[warm.len() / 2]
+    );
+}
+fn bench_thin_wall_lint() {
+    println!("\n=== THIN-WALL LINT LATENCY (median, setup/validation excluded) ===");
+    let flange = boolean_op(
+        &make_box(10.0, 10.0, 10.0, 1),
+        &make_box(30.0, 30.0, 0.1, 2),
+        BoolOp::Union,
+        None,
+        3,
+    )
+    .unwrap();
+    bench_lint_case("bulk_plus_flange", &flange);
+    bench_lint_case("plate_0.20", &make_box(20.0, 20.0, 0.2, 1));
+    bench_lint_case("tube_0.20", &make_pipe(5.0, 4.8, 20.0, 48, 1).unwrap());
+    let gear = make_gear(24, 1.0, 4.0, 20.0, 2.0, 1).unwrap();
+    bench_lint_case("gear24", &gear);
+    bench_instance_lint_case("gear24_instance", &gear);
 }
 
 fn dense_plate(n: usize) -> PolyMesh {
@@ -336,5 +474,6 @@ fn main() {
         s
     });
     println!("  (flange_plate 5-hole batch CSG speedup: {:.2}x vs sequential)", flange_seq / batch_flange);
+    bench_thin_wall_lint();
     bench_welding();
 }

@@ -2,7 +2,7 @@
 
 - **Status:** Milestone #1 Implemented (Milestones #2–#5 Help Wanted)
 - **Target:** Core (`sculta-core` & `sculta-lang`)
-- **Core Impact:** Strictly zero ML weights, `< 5 ms` deterministic checks, `0` extra output tokens on clean `--critique` builds
+- **Core Impact:** Strictly zero ML weights, bounded deterministic checks, `0` extra output tokens on clean `--critique` builds
 - **Design Review:** Required per feature PR (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
 
 ---
@@ -12,7 +12,7 @@
 Do **not** bundle a local neural critique model into core `sculta` — that would destroy the ~1.7–1.8 MB native / ~0.8 MB WASM / zero-GPU footprint while still having weaker 3D spatial judgment than the host frontier model.
 
 Instead, split quality feedback into:
-- **Layer A (Deterministic, inside `sculta-core`, 0 KB weights, `< 5 ms`):** Fast geometric linting, spatial assertions, and cutaway/wireframe diagnostic views.
+- **Layer A (Deterministic, inside `sculta-core`, 0 KB weights, `< 5 ms` target on the bounded reference corpus):** Fast geometric linting, spatial assertions, and cutaway/wireframe diagnostic views. The wall-thickness ray pass is bounded by sampled rays but still scales with triangle count, so large meshes may exceed the target until a ray index is added.
 - **Layer B (Host VLM visual loop):** The calling agent inspects the 4-view render and deterministic lint notes to refine geometry.
 
 ---
@@ -20,9 +20,10 @@ Instead, split quality feedback into:
 ## Prioritized Craftsmanship Features
 
 1. **Deterministic Geometric Craftsmanship Critic (`sculta lint` / `--critique`, `invariants.rs` & `spatial.rs`) — ✅ Implemented:**
-   - Emits **0 extra tokens** on clean `--critique` builds (`0.0%` FPR / `100.0%` recall verified across 28 reference + failure models; median `8.8 ms` end-to-end incl. eval).
-   - Flags `INVALID_SOLID`, `FLOATING_SHELL`, `DEGENERATE_FACES` (`> 0.5%`), `THIN_WALL` (`wall_proxy < 0.005`), `EXTREME_ASPECT` (`> 20:1`), `GRAZING_GAP` (scale-relative `5e-4 × pair_diag`), `PART_INTERSECTION`, and opt-in `RAW_BOX` (`--raw-box`).
-   - **Next refinements:** upgrade `THIN_WALL` to build on `WallThicknessReport`'s inward-ray `min`/`p01` in `features.rs` (separating localized chamfer/lip knife-edges from true thin walls), reuse `boolean::check_self_intersections`, and add center-of-mass stability/tipping overhang checks.
+   - Emits **0 extra tokens** on clean `--critique` builds; recall/false-positive coverage lives with the deterministic lint tests.
+   - Flags `INVALID_SOLID`, `FLOATING_SHELL`, `DEGENERATE_FACES` (`> 0.5%`), `THIN_WALL` (local `wall_p01 / diag < 0.005`, plus optional `sculta lint --min-wall LEN`), `EXTREME_ASPECT` (`> 20:1`), `GRAZING_GAP` (scale-relative `5e-4 × pair_diag`), `PART_INTERSECTION`, and opt-in `RAW_BOX` (`--raw-box`).
+   - `THIN_WALL` uses a cached wall-thickness-only inward-ray pass, reusing compiled features when available and measuring transformed instance geometry for absolute thresholds.
+   - **Next refinements:** reuse `boolean::check_self_intersections`, and add center-of-mass stability/tipping overhang checks.
    - **BVH-Accelerated Assembly Contact Graph (`spatial.rs`):** Computes exact pairwise part contacts (`INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`) using `SpatialBvh` + strict-interior piercing witness & inward face-centroid winding disambiguation (distinguishing flush mating / exact pin-in-bore `CONTACT` from volumetric `INTERSECTING`). Exposed via `sculta lint [--json] [--raw-box]`, `sculta eval --critique`, MCP `inspect({ lint: true })`, and WASM/JS `session.lint()`. Semantic "missing hardware" judgment intentionally stays in **Layer B** (the host frontier LLM).
 
 2. **Declarative Spatial Assertions & Stateless Articulation Sweeps (`assert` in `Sculta-Pipe`):**
