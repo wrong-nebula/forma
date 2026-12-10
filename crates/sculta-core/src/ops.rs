@@ -65,12 +65,16 @@ pub fn extrude_faces(
     // Collect boundary directed edges of the selected region
     let mut sel_dir_edges: HashSet<(usize, usize)> = HashSet::new();
     let mut sel_verts: HashSet<usize> = HashSet::new();
+    let mut edge_inst: HashMap<(usize, usize), u32> = HashMap::new();
     for &fi in &selected {
         let fv = &mesh.faces[fi].verts;
         let n = fv.len();
         for i in 0..n {
             sel_verts.insert(fv[i]);
             sel_dir_edges.insert((fv[i], fv[(i + 1) % n]));
+            if mesh.faces[fi].inst != 0 {
+                edge_inst.insert((fv[i], fv[(i + 1) % n]), mesh.faces[fi].inst);
+            }
         }
     }
 
@@ -115,7 +119,8 @@ pub fn extrude_faces(
     for (u, v) in wall_edges {
         let nu = dup_map[&u];
         let nv = dup_map[&v];
-        out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+        let wfi = out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+        out.faces[wfi].inst = edge_inst.get(&(u, v)).copied().unwrap_or(0);
     }
 
     out.compact_unused_verts();
@@ -182,6 +187,7 @@ fn extrude_inward_pocket(
             out.faces[fi].add_tag(tag);
         }
     }
+    out.inherit_inst(mesh);
     Ok(out)
 }
 
@@ -275,6 +281,7 @@ pub fn inset_faces(
                 Some("rim"),
             );
             out.faces[rim_fi].mat_id = f.mat_id;
+            out.faces[rim_fi].inst = f.inst;
         }
         // Inner face
         let mut inner_tags = f.tags.clone();
@@ -283,6 +290,7 @@ pub fn inset_faces(
         }
         let inner_fi = out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
         out.faces[inner_fi].mat_id = f.mat_id;
+        out.faces[inner_fi].inst = f.inst;
     }
     out.compact_unused_verts();
     out.ensure_outward_winding();
@@ -312,7 +320,8 @@ pub fn bevel_edges_with_warning(
     segments: usize,
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
-    let (out, warning) = bevel_edges_unchecked(mesh, sel, width, segments, op_id)?;
+    let (mut out, warning) = bevel_edges_unchecked(mesh, sel, width, segments, op_id)?;
+    out.inherit_inst(mesh);
     // Never trade a closed solid for an open or non-manifold one. When the edges leave
     // almost no room (the width collapses to ~0), the chamfer can tear the surface instead.
     let before = crate::invariants::MeshInvariants::compute(mesh);
@@ -969,15 +978,15 @@ fn transfer_face_materials(src: &PolyMesh, dst: &mut PolyMesh) {
         }
         (c / f.verts.len().max(1) as f64, m.face_normal(fi))
     };
-    let src_info: Vec<(Vec3, Vec3, u16)> = (0..src.faces.len())
+    let src_info: Vec<(Vec3, Vec3, (u16, u32))> = (0..src.faces.len())
         .map(|fi| {
             let (c, n) = info(src, fi);
-            (c, n, src.faces[fi].mat_id)
+            (c, n, (src.faces[fi].mat_id, src.faces[fi].inst))
         })
         .collect();
     for fi in 0..dst.faces.len() {
         let (c, n) = info(dst, fi);
-        let mut best: Option<(f64, u16)> = None;
+        let mut best: Option<(f64, (u16, u32))> = None;
         for &(sc, sn, mid) in &src_info {
             // Prefer faces facing the same way; break ties by distance.
             let facing = n.dot(sn);
@@ -989,8 +998,9 @@ fn transfer_face_materials(src: &PolyMesh, dst: &mut PolyMesh) {
                 best = Some((d, mid));
             }
         }
-        if let Some((_, mid)) = best {
+        if let Some((_, (mid, inst))) = best {
             dst.faces[fi].mat_id = mid;
+            dst.faces[fi].inst = inst;
         }
     }
 }
@@ -2089,6 +2099,7 @@ fn bevel_general_polyhedron(
         if new_fv.len() >= 3 {
             let out_fi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
             out.faces[out_fi].mat_id = f.mat_id;
+            out.faces[out_fi].inst = f.inst;
             out.faces[out_fi].surface = f.surface;
         }
     }
@@ -2362,6 +2373,7 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             let mut nf = Face::new(smallvec![v_curr, e_next, fp_idx, e_prev], f.lineage, op_id);
             nf.tags = f.tags.clone();
             nf.mat_id = f.mat_id;
+            nf.inst = f.inst;
             out.faces.push(nf);
         }
     }
@@ -2514,7 +2526,9 @@ pub fn shell_solid(
                 offset_cyls.iter().map(|&(s, ss, _)| (s, ss)).collect();
             tag_matching_curved_surfaces(&mut cavity, &cands);
         }
-        return boolean_op(mesh, &cavity, BoolOp::Difference, Some("cavity"), op_id);
+        let mut out = boolean_op(mesh, &cavity, BoolOp::Difference, Some("cavity"), op_id)?;
+        out.inherit_inst(mesh);
+        return Ok(out);
     }
 
     crate::deform::solidify_mesh(mesh, thickness, -1.0, open_top, op_id)
@@ -2565,12 +2579,18 @@ pub fn array_linear_bounded(
     if count > MAX_TOTAL {
         return Err(format!("array count {count} exceeds limit ({MAX_TOTAL})"));
     }
+    // Instance ids: copy k gets `tag_copy(k, stride)` (a single copy stays untagged).
+    let stride = mesh.max_inst().max(1);
     let mut acc = mesh.clone();
+    if count > 1 {
+        acc.tag_copy(0, stride);
+    }
     let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
     inst_bbs.push(mesh.aabb());
     let mut csg_unions = 0usize;
     for i in 1..count {
         let mut inst = mesh.clone();
+        inst.tag_copy(i as u32, stride);
         inst.translate(step * (i as f64));
         let ibb = inst.aabb();
         if union_all && inst_bbs.iter().any(|b| b.overlaps(&ibb, 1e-5)) {
@@ -2649,12 +2669,17 @@ pub fn array_radial_ex_bounded(
         };
         base.translate(offset);
     }
+    let stride = base.max_inst().max(1);
     let mut acc = base.clone();
+    if count > 1 {
+        acc.tag_copy(0, stride);
+    }
     let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
     inst_bbs.push(base.aabb());
     let mut csg_unions = 0usize;
     for i in 1..count {
         let mut inst = base.clone();
+        inst.tag_copy(i as u32, stride);
         let ang = 360.0 * (i as f64) / (count as f64);
         match ax {
             'x' => inst.rotate_deg(ang, 0.0, 0.0),
@@ -2732,11 +2757,12 @@ pub fn decimate_mesh(
     let ratio = target_ratio.clamp(0.05, 1.0);
     // Triangulate into working mesh
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    let mut tris: Vec<([usize; 3], u16, SmallVec<[Tag; 2]>)> = Vec::new();
+    type SrcTri = ([usize; 3], (u16, u32), SmallVec<[Tag; 2]>);
+    let mut tris: Vec<SrcTri> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face(fi) {
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+                tris.push((tri, (f.mat_id, f.inst), f.tags.clone()));
             }
         }
     }
@@ -3040,7 +3066,7 @@ pub fn decimate_mesh(
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
+    for (ti, (t, (mat_id, inst), tags)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
         let mut nv = SmallVec::<[usize; 4]>::new();
         for vi in t {
@@ -3056,6 +3082,7 @@ pub fn decimate_mesh(
         }
         let fi = out.add_face(nv, op_id, None);
         out.faces[fi].mat_id = mat_id;
+        out.faces[fi].inst = inst;
         out.faces[fi].tags = tags;
     }
     out.ensure_outward_winding();

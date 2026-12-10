@@ -1,0 +1,12 @@
+# Chip: edge with 8 inserts (face 0); top/bottom (faces 1, 2) with 8 inserts around the rim, a ring line, lighter centre
+size 256; aa 2
+param col = #bf1414
+param stripe = #f2f0e8
+f = min(face, 1)
+r = length(uv - 0.5)*2
+ins = mix(stripes(uv.x*8, 0.3, 0.02), step(fract(atan2(uv.y - 0.5, uv.x - 0.5)*1.27324), 0.32)*step(0.76, r), f)
+ring = smoothstep(0.03, 0.01, abs(r - 0.66))*f
+n = fbm(pos*40, oct=3)
+base = mix(mix(col*mix(1, 1.15, step(r, 0.64)*f), stripe, ins), stripe*0.92, ring)*(0.94 + 0.08*n)
+rough = 0.35 + 0.1*n
+height = 0.5 + (0.1*ins - 0.1*ring)*f

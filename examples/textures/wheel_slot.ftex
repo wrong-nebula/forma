@@ -1,0 +1,9 @@
+# Wheel ring cell: lacquer, radial number (top towards the rim), same size for 7 and 36; green for 0
+size 256; aa 2
+param tint = #b3121b
+param label = 0
+t = text(label, size=0.52, fit=vec(0.8, 0.78), fit_ref="00", rot=-90, aspect=aspect, weight=0.15)*step(0.5, face)*step(face, 1.5)
+n = fbm(uv*5, oct=4)
+base = mix(mix(tint, #0b7a2e, step(label, 0.5))*(0.88 + 0.24*n), #f2efe6, t)
+rough = 0.25 + 0.15*n + 0.1*t
+height = 0.5 + 0.04*t

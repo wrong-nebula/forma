@@ -1,0 +1,104 @@
+# Textured European roulette table (Sculta + sculta-tex). Z up, mm; wheel at -X, players at -Y.
+units("mm")
+WX = -1000      # centre of the wheel / rounded end
+TW = 1300       # table width
+XE = 1550       # +X end
+ZD = 720        # underside of the top
+ZT = 780        # top surface (wheel, felt)
+ZR = 830        # top of the armrest
+WS = 1.085      # radial scale of the wheel (bowl r = 510)
+dd = 2*pi/37
+def wood(p) = p | mat("varnished_wood", tex="varnished_wood.ftex", tile=600)
+def brass(p) = p | mat("brass", metallic=1, tex="brass.ftex", tile=300)
+def chrome(p) = p | mat("chrome", metallic=1, tex="chrome.ftex", tile=300)
+def leather(p) = p | mat("leather", tex="leather.ftex", tile=400)
+# wheel: numbers in the real order (clockwise seen from above), copy k at angle k*360/37;
+# the UV frame of each cell top turns with its copy: radial numbers without a rot list
+NUM = [0,26,3,35,12,28,7,29,18,22,9,31,14,20,1,33,16,24,5,10,23,8,30,11,36,13,27,6,34,17,25,2,21,4,19,15,32]
+
+# ---------- Top, armrest, skirting ----------
+def slab(e, h, z0) = box(XE - e - WX, TW - 2*e, h, z0=z0, at=((XE - e + WX)/2, 0, 0)) | add(cyl(TW/2 - e, h, segs=128, z0=z0), at=(WX, 0, 0))
+table_top = wood(slab(0, ZT - ZD, ZD) | bevel(bottom_rim, 12, segs=2))
+armrest = wood(slab(0, ZR - ZT + 1, ZT - 1) | cut(slab(70, 200, ZT - 50)) | bevel(top_rim, 18, segs=3))
+skirting = wood(slab(30, 60, 0))
+
+# ---------- Tufted leather body ----------
+BY = 620
+BX = 1520
+_cxy = sphere(1, segs=12) | scale(100, 34, 105)
+_cyx = sphere(1, segs=12) | scale(34, 100, 105)
+_bt = sphere(9, segs=8)
+_long = _cxy | array(15, (180,0,0)) | array(4, (0,0,190)) | move(WX, BY, 110)
+  | add(_cxy | array(15, (180,0,0)) | array(3, (0,0,190)) | move(WX + 90, BY, 205))
+  | add(_bt | array(15, (180,0,0)) | array(4, (0,0,190)) | move(WX + 90, BY + 4, 110))
+  | add(_bt | array(15, (180,0,0)) | array(3, (0,0,190)) | move(WX, BY + 4, 205))
+  | mirror(y)
+_end = _cyx | array(7, (0,180,0)) | array(4, (0,0,190)) | move(BX, -540, 110)
+  | add(_cyx | array(8, (0,180,0)) | array(3, (0,0,190)) | move(BX, -630, 205))
+_col = _cyx | array(4, (0,0,190)) | move(BY, 0, 110) | add(_bt | array(3, (0,0,190)) | move(BY + 4, 0, 205))
+_colb = _cyx | array(3, (0,0,190)) | move(BY, 0, 205) | add(_bt | array(4, (0,0,190)) | move(BY + 4, 0, 110)) | rot(0, 0, 180/22)
+_round = _col | add(_colb) | radial(22) | move(WX, 0, 0) | intersect(box(800, 1600, 900, at=(WX - 400, 0, 390)))
+body = leather(box(BX - WX, 2*BY, ZD - 59, z0=60, at=((BX + WX)/2, 0, 0))
+  | add(cyl(BY, ZD - 59, segs=96, z0=60), at=(WX, 0, 0))
+  | add(_long) | add(_end) | add(_round)
+  | intersect(box(BX + 30 - WX, 2*BY + 60, ZD - 60, z0=60, at=((BX + 30 + WX)/2, 0, 0)) | add(cyl(BY + 30, ZD - 60, segs=96, z0=60), at=(WX, 0, 0))))
+
+# ---------- Felt and layout (the layout fills the 1600 x 1000 slab) ----------
+felt = box(1960, 1160, 3, z0=ZT, at=(500, 0, 0)) | mat("felt", tex="felt.ftex", tile=400)
+layout = box(1600, 1000, 2, z0=ZT + 3, at=(520, 0, 0)) | mat("table_layout", tex="table_layout.ftex")
+
+# ---------- Wheel ----------
+def pa(f, r) = (r*WS*cos(f*dd), r*WS*sin(f*dd))
+bowl = wood(revolve([(0,0),(450,0),(464,14),(470,40),(470,160),(466,184),(455,201),(437,211),(415,213),(397,207),(386,195),(380,180),(366,162),(330,112),(330,48),(0,48)], segs=128) | scale(WS, WS, 1) | move(WX, 0, ZT))
+rotor = wood(revolve([(0,48),(325,48),(325,100),(168,100),(164,106),(130,125),(90,142),(45,153),(0,156)], segs=128) | scale(WS, WS, 1) | move(WX, 0, ZT))
+pockets = extrude2d([pa(-0.45,172), pa(0,172), pa(0.45,172), pa(0.45,255), pa(0.225,255), pa(0,255), pa(-0.225,255), pa(-0.45,255)], 100, 106)
+  | radial(37) | move(WX, 0, ZT)
+  | mat("pocket", tex="pocket.ftex", tile=200, tint=["#b3121b","#141414"], label=NUM)
+cases = extrude2d([pa(-0.46,262), pa(0,262), pa(0.46,262), pa(0.46,318), pa(0.23,318), pa(0,318), pa(-0.23,318), pa(-0.46,318)], 100, 110)
+  | radial(37) | move(WX, 0, ZT)
+  | mat("wheel_slot", tex="wheel_slot.ftex", tint=["#b3121b","#141414"], label=NUM)
+_fret = box(90, 2, 18, at=(214, 0, 109)) | rot(0, 0, 180/37) | radial(37)
+_defl = box(22, 22, 14) | rot(0, 0, 45) | scale(1.6, 0.6, 1) | move(352, 0, 140) | radial(8)
+wheel_brass = brass(_fret | add(_defl) | add(torus(258.5, 3, segs=96), at=(0, 0, 104)) | add(cone(58, 26, 30, z0=154)) | add(cyl(30, 10, z0=182))
+  | scale(WS, WS, 1) | move(WX, 0, ZT))
+_arm = tube([(0,0,222),(55,0,222),(82,0,214)], r=6) | add(sphere(12, segs=16), at=(86,0,212)) | radial(4)
+turret = chrome(cyl(9, 60, segs=24, z0=190) | add(cyl(14, 14, segs=24, z0=214)) | add(_arm) | add(sphere(13, segs=16), at=(0, 0, 252))
+  | scale(WS, WS, 1) | move(WX, 0, ZT))
+ball = sphere(9, segs=16) | move(WX + 372*WS*cos(1.2), 372*WS*sin(1.2), ZT + 186) | mat("ball", tex="ball.ftex")
+
+# ---------- Brass rail around the wheel end ----------
+RR = 615
+ZH = ZR + 110
+_post = cyl(9, ZH - ZR + 2, segs=16, z0=ZR - 2) | add(cyl(20, 10, segs=24, z0=ZR - 2))
+brass_rail = brass(tube([(WX + RR*cos(pi/2 + pi*i/32), RR*sin(pi/2 + pi*i/32), ZH) for i in range(33)], r=10)
+  | add(tube([(WX, RR, ZH), (-430, RR, ZH)], r=10))
+  | add(tube([(WX, -RR, ZH), (-430, -RR, ZH)], r=10))
+  | add(sphere(15, segs=16), at=[(-430, RR, ZH), (-430, -RR, ZH)])
+  | add(_post, at=[(WX + RR*cos(pi/2 + pi*i/6), RR*sin(pi/2 + pi*i/6), 0) for i in range(7)])
+  | add(_post, at=[(-720, RR, 0), (-720, -RR, 0), (-450, RR, 0), (-450, -RR, 0)]))
+
+# ---------- Tufted stools ----------
+_sc = sphere(1, segs=12) | scale(85, 85, 26)
+_psy = sphere(1, segs=10) | scale(80, 12, 80)
+_psx = sphere(1, segs=10) | scale(12, 80, 80)
+def pouf(px, py) = box(460, 460, 360, z0=80) | bevel(vertical, 30, segs=3)
+  | add(_sc | array(3, (150,0,0)) | array(3, (0,150,0)), at=(-150, -150, 440))
+  | add(_psy | array(3, (150,0,0)) | array(2, (0,0,150)) | move(-150, 230, 185) | mirror(y))
+  | add(_psx | array(3, (0,150,0)) | array(2, (0,0,150)) | move(230, -150, 185) | mirror(x))
+  | move(px, py, 0)
+stools = leather(pouf(-400, -1050) | add(pouf(250, -1050)) | add(pouf(900, -1050)))
+stool_bases = wood(box(420, 420, 81, z0=0) | bevel(vertical, 25, segs=2) | add(box(420, 420, 81, z0=0) | bevel(vertical, 25, segs=2), at=[(650, 0, 0), (1300, 0, 0)]) | move(-400, -1050, 0))
+
+# ---------- Chips: 5 stacks along the player edge (stack-major ids: colour = stack) ----------
+JC = ["#b51a1a", "#1d3fa8", "#17803c", "#e07a18", "#e9e6dc"]
+JB = ["#f2f0e8", "#f2f0e8", "#f2f0e8", "#f2f0e8", "#2747a8"]
+chips = cyl(19.5, 3.3, segs=48, z0=0) | array(5, (60, 0, 0)) | array(9, (0, 0, 3.6))
+  | cut(box(50, 50, 40, z0=3.6*5 - 0.15), at=(60, 0, 0))
+  | cut(box(50, 50, 40, z0=3.6*7 - 0.15), at=(120, 0, 0))
+  | cut(box(50, 50, 40, z0=3.6*3 - 0.15), at=(180, 0, 0))
+  | move(-200, -468, ZT + 5)
+  | mat("chip", tex="chip.ftex", col=JC, stripe=JB)
+# bets placed on the layout (17, 26, 10, 2nd 12)
+_m = cyl(19.5, 3.3, segs=48, z0=ZT + 5)
+bets = _m | move(470, 20, 0) | add(_m, at=[(770, 20, 0), (270, -160, 0), (640, 420, 0), (640, 420, 3.6), (770, 20, 3.6)])
+  | mat("bet", tex="chip.ftex", col=JC, stripe=JB)

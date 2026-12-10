@@ -519,6 +519,15 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     let jlen = u32::from_le_bytes([glb_yup[12], glb_yup[13], glb_yup[14], glb_yup[15]]) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&glb_yup[20..20 + jlen]).unwrap();
     assert_eq!(gltf["asset"]["extras"]["sculta_yup"].as_bool(), Some(true));
+    // ...and the script unit, so tools can take positions in script coordinates
+    assert_eq!(gltf["asset"]["extras"]["sculta_unit"].as_str(), Some("m"));
+    let mut sc = sculta_core::Scene::new();
+    sc.unit = sculta_core::Unit::Millimeter;
+    sc.add_box("a", 1.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.0)).unwrap();
+    let sg = sc.export_scene_glb_bytes(true).unwrap();
+    let sl = u32::from_le_bytes([sg[12], sg[13], sg[14], sg[15]]) as usize;
+    let sj: serde_json::Value = serde_json::from_slice(&sg[20..20 + sl]).unwrap();
+    assert_eq!(sj["asset"]["extras"]["sculta_unit"].as_str(), Some("mm"));
     let acc_min = gltf["accessors"][0]["min"].as_array().unwrap();
     let acc_max = gltf["accessors"][0]["max"].as_array().unwrap();
     let gltf_dy = acc_max[1].as_f64().unwrap() - acc_min[1].as_f64().unwrap();

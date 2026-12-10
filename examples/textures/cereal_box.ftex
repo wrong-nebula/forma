@@ -1,0 +1,14 @@
+# Cereal box: front face (sun, barcode), sides (band + brand) and plain top, each at its measured aspect
+size 512; aa 2
+param col = #f2b705
+param brand = "CROC"
+q = uv*vec(aspect, 1)
+front = step(0.5, aspect)*step(face, 0.5)              # front/back face (the sides are narrow)
+side = step(face, 0.5)
+sun = smoothstep(0.17, 0.16, length(q - vec(0.5*aspect, 0.62)))*front
+band = step(0.12, uv.y)*step(uv.y, 0.32)*side
+t = text(brand, at=vec(0.5, 0.22), size=0.12, fit=vec(0.85, 0.16), aspect=aspect, weight=0.17)*side
+bar = stripes(uv.x*60, 0.5, 0.05)*step(0.86, uv.y)*step(uv.y, 0.94)*step(0.62, uv.x)*step(uv.x, 0.9)*front
+n = fbm(pos*8, oct=3)
+base = mix(mix(mix(mix(col*(0.95 + 0.08*n), #b3261e, band), #ffd35a, sun*(1 - band)), #ffffff, t), #111111, bar)
+rough = 0.45 - 0.1*band

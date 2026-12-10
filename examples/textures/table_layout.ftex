@@ -1,0 +1,20 @@
+size 2048; aa 2   # Roulette layout (after ref): dozens on the dealer side, numbers on oval chips, even-money bets on the player side; fills the slab
+param aspect = 1.6 [1.3..2.5]    # slab width/height; q = unstretched coordinate
+param felt = #0d6a32
+q = uv*vec(aspect, 1)
+def T(s, g, h, r=0) = text(s, p=q, at=g.center, size=h, fit=g.cell*0.8, rot=r)
+d = grid(q, 3, 1, at=vec(0.125*aspect, 0.04), size=vec(0.75*aspect, 0.17))       # dozens (back)
+n = grid(q, 12, 3, at=vec(0.125*aspect, 0.21), size=vec(0.75*aspect, 0.54))      # numbers
+c = grid(q, 1, 3, at=vec(0.875*aspect, 0.21), size=vec(0.105*aspect, 0.54))      # columns
+s = grid(q, 6, 1, at=vec(0.125*aspect, 0.75), size=vec(0.75*aspect, 0.19))       # even-money bets (players)
+k = 3*n.i + 3 - n.j                                                              # back row: 3, 6 ... 36
+o = smoothstep(1.0, 0.96, length((q - n.center)/vec(0.048, 0.045)))*n.inside   # oval chip
+red = sel(mod(k + (mod(k - 1, 18) >= 10), 2), 0, 1)
+tn = text(k, p=q, at=n.center, size=0.05, fit=vec(0.076, 0.066), weight=0.15)*n.inside
+t = max(T("2 to 1", c, 0.04), T(sel(d.i, "1st 12", "2nd 12", "3rd 12"), d, 0.075), T(sel(s.i, "1-18", "EVEN", "", "", "ODD", "19-36"), s, 0.06), text(0, p=q, at=vec(0.08*aspect, 0.48), size=0.1))
+e = clamp(t + smoothstep(0.0035, 0.002, min(n.line, c.line, d.line, s.line, abs(max(abs(uv.y - 0.48) - 0.27, uv.x - 0.125, 0.02 + 0.23*abs(uv.y - 0.48) - uv.x))*aspect)))   # ink: text, lines, zero outline
+g = felt*(0.86 + 0.28*fbm(q*60, oct=4))*(0.96 + 0.08*noise(q*900))
+f = mix(g, mix(#151515, #b0161c, red)*(0.92 + 0.1*fbm(q*40, oct=2)), o)
+base = mix(mix(mix(f, sel(s.i - 2, #b0161c, #151515), (abs(s.i - 2.5) < 1)*step(abs(s.local.x - 0.5) + abs(s.local.y - 0.5)*0.9, 0.34)), #efe8d2, e), #f4f0e4, tn)
+rough = 0.95 - 0.25*e - 0.5*o
+height = 0.5 + 0.04*noise(q*900) + 0.1*o - 0.05*tn

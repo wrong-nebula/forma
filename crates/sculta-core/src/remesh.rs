@@ -10,6 +10,7 @@ use smallvec::smallvec;
 /// Fast exact X-scanline Jordan-curve ray-triangle parity voxelizer + Surface Nets dual contourer.
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
 /// than brute-force O(N^3 * T) winding numbers while staying 100% watertight and deterministic!
+/// Face identity is destroyed: output faces carry instance id 0.
 pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("remesh: empty mesh".into());
@@ -579,12 +580,14 @@ fn bisect_plane_direct(
     // Clip every triangulated face of `mesh`, preserving original material & face tag.
     for fi in 0..mesh.faces.len() {
         let mat_id = mesh.faces[fi].mat_id;
+        let inst = mesh.faces[fi].inst;
         let tags = mesh.faces[fi].tags.clone();
         let face_op = mesh.faces[fi].op_id;
         let emit = |out: &mut PolyMesh, a: usize, b: usize, c: usize| {
             if a != b && b != c && c != a {
                 let id = out.add_face(smallvec![a, b, c], face_op, None);
                 out.faces[id].mat_id = mat_id;
+                out.faces[id].inst = inst;
                 out.faces[id].tags = tags.clone();
             }
         };
@@ -807,7 +810,8 @@ pub fn bisect_mesh(
     let d_plane = if clear_inner { -offset } else { offset };
 
     // Fast, exact direct half-space clip + 2D planar cap (zero 3D CSG splitting artifacts).
-    if let Some(res) = bisect_plane_direct(mesh, dir, d_plane, op_id) {
+    if let Some(mut res) = bisect_plane_direct(mesh, dir, d_plane, op_id) {
+        res.inherit_inst(mesh);
         return Ok(res);
     }
 
@@ -850,5 +854,7 @@ pub fn bisect_mesh(
     }
     cutter.ensure_outward_winding();
 
-    boolean_op(mesh, &cutter, BoolOp::Difference, Some("bisect"), op_id)
+    let mut res = boolean_op(mesh, &cutter, BoolOp::Difference, Some("bisect"), op_id)?;
+    res.inherit_inst(mesh);
+    Ok(res)
 }

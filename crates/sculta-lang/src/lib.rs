@@ -157,7 +157,7 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/sculta_pipe.gbnf
 
 /// Concise reference for Sculta-Pipe (~485 o200k tokens).
 /// Keeps core MCP tool schemas strictly under 800 tokens; advanced topics load on demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Sculta-Pipe (Z-up, watertight, default m; scalars persist):
+pub const SPEC_PIPE: &str = r##"Sculta-Pipe (Z-up, watertight, default m; scalars persist):
 name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; [e for i in range(n)] (a mesh list pipes as its union; add/cut/union([..])); math +-*/ sqrt sin cos tan asin acos atan atan2 abs pi; last exports; pass --scene (CLI) or scene=true (MCP) to export/render ALL parts).
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
@@ -167,8 +167,8 @@ Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
-mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
-Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst)"#;
+mat(name,color=(r,g,b[,a]) or "#hex",metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
+Topics (inspect): deform(solidify,deform) curves(bezier,nurbs,sweep) uv(unwrap,decimate,vcolor) remesh(remesh,bisect,load) scene(group,inst) tex(mat tex=)"##;
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -207,7 +207,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bezier([(x,y,z),...], segs=24)` -> returns 3D path list for `tube()`, `sweep()`, `deform(\"curve\")`\n\
              - `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path\n\
              - `extrude2d(outer, z0, z1, holes=[[(x,y),...], ...])` -> watertight extrusion with inner holes (no booleans)\n\
-             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep"
+             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep. tube()/sweep() walls carry uv in metres (u along the path, v around the section): textures run along them."
         ),
         "uv" | "normals" => Ok(
             "Sculta-Pipe // Smooth Normals & LSCM UVs:\n\
@@ -233,7 +233,21 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Pass `scene: true` to MCP `export` (or `--scene` in `sculta eval` / `sculta render` / `sculta draw`) to export ALL named parts & instances together (`.glb`/`.blend` hierarchy, `.obj` `o <name>` groups, multi-`<object>` `.3mf`, multi-solid `.step`, combined `.stl`, and full-scene `.png`/`.svg` previews). Without `--scene`, only the last-modified part exports.\n\
              - Prefix temporary/helper meshes with `_` (e.g. `_bar = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part or instance set with `del(\"name\")`."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "tex" | "texture" | "textures" => Ok(
+            "Sculta-Pipe // Procedural textures (.ftex, baked into GLB by `tex` builds, auto UVs):\n\
+             - `mat(name, tex=\"f.ftex\", seed=1, variants=1, tile=0.5, size=px, order=, <param>=v|[per-instance])` — tex: path (from the script's dir) or inline source if it has `=` (lines split by `;`/`\\n`). tile: one tile's length in script units. along=\"long\"|x|y|z: image x along that axis. detail=\"d.ftex\": relief tile every detail_tile=0.1. origin=(x,y,z): tile start.\n\
+             - `mat(\"name\")` alone reuses the last mat of that name (tex=, params...), warns if undefined/redefined; `mat(name, ...)` without a part declares it.\n\
+             - No `tile` header: image on each instance's main face and faces shaped like it, other faces plain `edge=\"#hex\"`; `layout=\"all\"|\"top,sides\"`; .ftex reading `face` = all faces.\n\
+             - Other kwargs set .ftex params: number/string (\"#rrggbb\", text)/literal (r,g,b) = constant; [list] = per instance ((r,g,b) items = colors): `tint=[\"#111\",\"#b00\"], label=[0,32,15]`. `color=(r,g,b)|[...]` = .ftex input `color`. Reserved: r m a faces tag.\n\
+             - Instance k (id k+1) takes list[k % len]; ids = order of at=[...] points and array()/radial() copies (row-major). No ids: connected components sorted by order= (\"angle\"|\"x\"|\"-y\"|\"xz\"…).\n\
+             .ftex (full: `sculta tex --spec`): `size 1024 tile`; `param wear = 0.5 [0..1]`; `param tint = #c0392b`; `v = expr`; inputs uv pos face aspect color; outputs base rough metal height; fns rgb mix smoothstep noise fbm voronoi warp wood weave bricks stripes rand pick text sel grad; shapes circle rect ellipse poly star seg bez textd smin rot radial -> fill stroke bevel glow.\n\
+             Ex: `mat(\"oak\", tex=\"size 512 tile; base = rgb(0.5,0.33,0.16)*(0.7+0.6*fbm(pos*vec(2,40)))\", tile=0.6)`"
+        ),
+        // Served in full by `tex` builds (sculta-mcp, `sculta spec`), which hold the .ftex reference.
+        "tex-more" => Ok("Sculta-Pipe // .ftex details (shapes, text, placement on parts): needs a build with feature `tex`."),
+        "tex-mesh" => Ok("Sculta-Pipe // .ftex on the mesh (mesh inputs, low poly, look headers, layers, export settings): needs a build with feature `tex`."),
+        "tex-nature" => Ok("Sculta-Pipe // .ftex recipes for natural materials (leather, rock, bark, marble, sand, grass): needs a build with feature `tex`."),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, tex, tex-more, tex-mesh, tex-nature)")),
     }
 }
 
@@ -254,6 +268,22 @@ Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. `r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bare_pipe_op_reads_as_empty_call() {
+        // `| flat` alone = `| flat()`; with something after it, a clear error
+        let mut a = Scene::new();
+        eval_script(&mut a, Dialect::Pipe, "p = sphere(1, segs=7) | flat | move(1, 0, 0)").unwrap();
+        let mut b = Scene::new();
+        eval_script(&mut b, Dialect::Pipe, "p = sphere(1, segs=7) | flat() | move(1, 0, 0)").unwrap();
+        let (ma, mb) = (a.get_part("p").unwrap(), b.get_part("p").unwrap());
+        assert_eq!((ma.smooth_angle_deg, ma.verts.len()), (mb.smooth_angle_deg, mb.verts.len()));
+        let mut c = Scene::new();
+        let err = eval_script(&mut c, Dialect::Pipe, "p = box(1, 1, 1) | move 3").unwrap_err();
+        assert!(err.contains("`| move(...)`"), "{err}");
+        let err = eval_script(&mut c, Dialect::Pipe, "p = box(1, 1, 1) | bevel").unwrap_err();
+        assert!(err.contains("missing edges"), "{err}");
+    }
 
     #[test]
     fn test_unknown_kwargs_and_clamp_warnings() {

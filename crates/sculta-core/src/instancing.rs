@@ -414,7 +414,6 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
         mat_hash = fnv_mix(mat_hash, m.ior.to_bits() as u64);
         mat_hash = fnv_mix(mat_hash, m.double_sided as u64);
     }
-
     let mut topo_uv_hash = FNV_OFFSET;
     for f in &mesh.faces {
         topo_uv_hash = fnv_mix(topo_uv_hash, f.verts.len() as u64);
@@ -532,6 +531,9 @@ fn solve_trs_between(
 ) -> Option<(Trs, MatchKind)> {
     let nv = proto.verts.len();
     if nv == 0 || nv != cand.verts.len() || proto.faces.len() != cand.faces.len() {
+        return None;
+    }
+    if proto.materials.iter().chain(&cand.materials).any(|m| m.tex.is_some()) {
         return None;
     }
     // Verify identical face-vertex topology (guards against any 64-bit hash collision)

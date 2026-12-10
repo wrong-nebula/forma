@@ -113,6 +113,19 @@ sculta draw --out blueprint.svg script.sculta               # dimensioned vector
 
 ---
 
+## Textures
+
+Procedural textures (opt-in, `cargo build --release -p sculta-cli --features tex`): a prompt becomes a few-line `.ftex` and a textured GLB.
+
+```
+mat("oak", tex="oak.ftex", seed=3, tile=600)                       # one material, tiled in script units
+mat("cap", tex="cap.ftex", tint=["#1a1a1a","#b3121b"], label=[0,32,15])  # per-instance variants
+```
+
+`sculta tex oak.ftex --seeds 1..4 --out dir` previews variants. Default binary size is unchanged. See [How to use procedural textures](docs/how-to/textures.md).
+
+---
+
 ## npm Package (`sculta-3d`)
 
 [![npm version](https://img.shields.io/npm/v/sculta-3d?color=7ae08c&label=npm%20sculta-3d)](https://www.npmjs.com/package/sculta-3d)
@@ -203,6 +216,7 @@ Start from the [**Documentation Hub (`docs/README.md`)**](docs/README.md) or jum
 | Embed `sculta` in Node.js, Cloudflare Workers, Edge, or browsers | [How to embed sculta in JS, Edge, and Browsers](docs/how-to/embed-wasm-js.md) |
 | Deploy `sculta-server`, Docker, AWS Lambda, or offline sandboxes | [How to deploy Sculta (HTTP, Docker, Cloud & Sandboxes)](docs/how-to/deploy-http-server.md) |
 | Author in `mm`/`in` or heal & decimate existing meshes | [How to work with units and process existing meshes](docs/how-to/units-and-mesh-processing.md) |
+| Add procedural `.ftex` textures to GLB parts (opt-in `tex` feature) | [How to use procedural textures](docs/how-to/textures.md) |
 | CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (`sculta` and `sculta`)](docs/reference/cli.md) |
 | `Sculta-Pipe`, `Sculta-DSL`, units, and format matrix | [Reference: Language, units, and formats](docs/reference/language-and-formats.md) |
 | MCP schemas, JS/TS/Edge API, and HTTP endpoints & limits | [Reference: MCP, JS/TS/Edge, and HTTP APIs](docs/reference/apis.md) |

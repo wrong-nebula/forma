@@ -1,7 +1,7 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
+//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--usd] [--mtlx] [--render PNG] [--draw SVG] [file|-]
 //!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
@@ -38,21 +38,31 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--usd] [--mtlx] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
-           sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
-           sculta version | --version | -V\n\
+           sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene|tex|tex-more|tex-mesh|tex-nature] [--gbnf]"
+    ));
+    if cfg!(feature = "tex") {
+        write_stdout_line("sculta tex <file.ftex> [--seeds 1..4] [--out DIR] [--size N] [--set k=v] [--check] | sculta tex --spec   (feature \"tex\")");
+    }
+    write_stdout_line(
+        "sculta version | --version | -V\n\
            sculta --help\n\
          \n\
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
-                                 (default without --scene exports ONLY the last-modified part)\n\
+                                 (without --scene: ONLY the last-modified part, and a WARN names the rest)\n\
            --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
+           --usd, --mtlx         With --out x.glb: also x.usda (whole scene, UsdPreviewSurface) and/or\n\
+                                 x_maps/<material>.mtlx (OpenPBR), over the GLB's own baked images\n\
+                                 (x_maps/); feature \"tex\"\n\
+           --draft               Fast texture bake while iterating: images <=512 px, aa 1\n\
+                                 (~10x faster on fur); drop it for the final GLB\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
@@ -68,14 +78,67 @@ fn print_help() {
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
-           sculta spec --topic deform     # also: curves, uv, remesh, scene\n\
+           sculta spec --topic deform     # also: curves, uv, remesh, scene, tex, tex-more, tex-mesh, tex-nature\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
            1  Script, I/O, or export error\n\
            2  Invalid CLI usage or flag\n\
-           3  Strict manifold/invariant check failed"
-    ));
+           3  Strict manifold/invariant check failed",
+    );
+}
+
+#[cfg(feature = "tex")]
+mod tex;
+
+/// Warning of a write without `--scene` on a scene of several objects: what was written, the
+/// parts and instance sets left out (first 8 of each), and the same command with `--scene`.
+fn dropped_objects_note(scene: &Scene, written: &str, args: &[String]) -> String {
+    let last = scene.last_part_name().unwrap_or("last");
+    let list = |names: Vec<&str>| {
+        let n = names.len();
+        let mut s = names.into_iter().take(8).collect::<Vec<_>>().join(", ");
+        if n > 8 {
+            s.push_str(&format!(", ... {} more", n - 8));
+        }
+        s
+    };
+    let parts: Vec<String> = scene.part_names();
+    let other: Vec<&str> =
+        parts.iter().map(String::as_str).filter(|n| *n != last).collect();
+    let sets = scene.instance_set_names();
+    let mut left = vec![];
+    if !other.is_empty() {
+        left.push(format!("{} other part(s) [{}]", other.len(), list(other)));
+    }
+    if !sets.is_empty() {
+        left.push(format!(
+            "{} instance(s) in {} set(s) [{}]",
+            scene.total_instance_count(),
+            sets.len(),
+            list(sets)
+        ));
+    }
+    let quote = |a: &String| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=,+@%".contains(c);
+        if !a.is_empty() && a.chars().all(plain) {
+            a.clone()
+        } else {
+            format!("'{}'", a.replace('\'', "'\\''"))
+        }
+    };
+    let cmd: Vec<String> = args
+        .first()
+        .map(quote)
+        .into_iter()
+        .chain(["--scene".to_string()])
+        .chain(args.iter().skip(1).map(quote))
+        .collect();
+    format!(
+        "WARN: {written} holds only the last part '{last}' (no --scene); left out: {}. To write the whole scene: sculta {}",
+        left.join(" and "),
+        cmd.join(" ")
+    )
 }
 
 fn main() {
@@ -110,7 +173,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if i + 1 >= args.len() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|tex|tex-more|tex-mesh|tex-nature)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());
@@ -135,6 +198,21 @@ fn main() {
                 }
             }
             if let Some(t) = topic {
+                #[cfg(feature = "tex")]
+                if t.trim() == "tex-more" {
+                    write_stdout_line(sculta_tex::SPEC_MORE);
+                    return;
+                }
+                #[cfg(feature = "tex")]
+                if t.trim() == "tex-mesh" {
+                    write_stdout_line(sculta_tex::SPEC_MESH);
+                    return;
+                }
+                #[cfg(feature = "tex")]
+                if t.trim() == "tex-nature" {
+                    write_stdout_line(sculta_tex::SPEC_NATURE);
+                    return;
+                }
                 match spec_topic(&t) {
                     Ok(s) => {
                         write_stdout_line(s);
@@ -249,6 +327,8 @@ fn main() {
             }
             return;
         }
+        #[cfg(feature = "tex")]
+        "tex" => process::exit(tex::subcommand(&args[1..])),
         "eval" | "lint" | "render" | "draw" => {}
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `sculta --help`.");
@@ -263,6 +343,9 @@ fn main() {
     let mut unit: Option<Unit> = None;
     let mut export_settings = sculta_core::ExportSettings::default();
     let mut strict = true;
+    let mut draft = false;
+    // `--usd` / `--mtlx`: the scene (USD) and its materials (MaterialX) next to the baked GLB.
+    let (mut scene_usd, mut scene_mtlx) = (false, false);
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
     let mut critique = is_lint_cmd;
@@ -372,6 +455,10 @@ fn main() {
                 strict = true;
                 i += 1;
             }
+            "--draft" => {
+                draft = true;
+                i += 1;
+            }
             "--no-strict" => {
                 strict = false;
                 i += 1;
@@ -457,6 +544,18 @@ fn main() {
                 export_settings.smooth_deg = Some(deg.min(180.0));
                 i += 2;
             }
+            "--usd" | "--mtlx" if !is_render_cmd && !is_draw_cmd => {
+                if !cfg!(feature = "tex") {
+                    eprintln!("ERR: {} needs a build with feature \"tex\"", args[i]);
+                    process::exit(2);
+                }
+                if args[i] == "--usd" {
+                    scene_usd = true;
+                } else {
+                    scene_mtlx = true;
+                }
+                i += 1;
+            }
             arg if arg.starts_with('-') && arg != "-" => {
                 eprintln!("ERR: unknown flag '{arg}'. Run `sculta --help`.");
                 process::exit(2);
@@ -472,6 +571,12 @@ fn main() {
         }
     }
 
+    if (scene_usd || scene_mtlx) && !out_path.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"))) {
+        eprintln!("ERR: --usd / --mtlx are written from the baked GLB: add --out model.glb (writes model.usda and model_maps/ next to it)");
+        process::exit(2);
+    }
+    #[cfg(not(feature = "tex"))]
+    let _ = (scene_usd, scene_mtlx);
     if is_render_cmd && render_path.is_none() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
@@ -524,16 +629,31 @@ fn main() {
         scene.unit = u;
     }
 
+    // Directory of the script: `.ftex` paths of `mat(tex=...)` are relative to it.
+    #[cfg(feature = "tex")]
+    let tex_dir: PathBuf = match in_file.as_deref() {
+        None | Some("-") => PathBuf::from("."),
+        Some(p) => std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).to_path_buf(),
+    };
+
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(obs) => {
+            let textured = scene.has_tex_materials();
+            if textured && !cfg!(feature = "tex") {
+                eprintln!("tex= ignored: built without feature \"tex\"");
+            }
             let total_objs = scene.part_names().len() + scene.total_instance_count();
             let wrote_any = out_path.is_some() || render_path.is_some() || draw_path.is_some();
-            if !export_scene && wrote_any && total_objs > 1 {
-                let last = scene.last_part_name().unwrap_or("last");
-                eprintln!(
-                    "NOTE: scene has {total_objs} objects, but exported/rendered only the last part ('{last}') because --scene was not set. Pass --scene to export/render all {total_objs} objects together."
-                );
-            }
+            // Without --scene only the last part is written: say which objects were left out, last
+            // (after the observation, where it is seen), with the command that writes them all.
+            let dropped_note = (!export_scene && wrote_any && total_objs > 1).then(|| {
+                let written: Vec<String> = [&out_path, &render_path, &draw_path]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                dropped_objects_note(&scene, &written.join(", "), &args)
+            });
             if export_scene && wrote_any {
                 let helpers = scene.consumed_helper_names();
                 if !helpers.is_empty() {
@@ -552,13 +672,63 @@ fn main() {
                 }
                 process::exit(1);
             };
+            #[cfg(feature = "tex")]
+            let tex_root = scene.fs_import_root.clone();
+            #[cfg(not(feature = "tex"))]
+            let _ = draft; // --draft only changes texture bakes
+            #[cfg(feature = "tex")]
+            let tex_fs = tex::Fs { allow: allow_fs_import, root: tex_root.as_deref(), draft };
+            #[cfg(feature = "tex")]
+            if textured && allow_fs_import && tex_root.is_none() && (out_path.is_some() || render_path.is_some()) {
+                if let Err(e) = tex::check_sources(&scene, &tex_dir) {
+                    fail_output(format!("tex: {e}"));
+                }
+            }
             if let Some(ref out) = out_path {
+                #[cfg(feature = "tex")]
+                let is_glb = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+                // Formats without images get the average colour of each texture (feature `tex`).
+                #[cfg(feature = "tex")]
+                let flat = if textured && !is_glb {
+                    Some(tex::flat_scene(&scene, &tex_dir, tex_fs).unwrap_or_else(|e| fail_output(format!("tex: {e}"))))
+                } else {
+                    None
+                };
+                #[cfg(feature = "tex")]
+                let src_scene = flat.as_ref().unwrap_or(&scene);
+                #[cfg(not(feature = "tex"))]
+                let src_scene = &scene;
                 if export_scene {
-                    if let Err(e) = scene.export_scene_path(out) {
+                    if let Err(e) = src_scene.export_scene_path(out) {
                         fail_output(format!("scene export failed: {e}"));
                     }
-                } else if let Err(e) = scene.export(out, None) {
+                } else if let Err(e) = src_scene.export(out, None) {
                     fail_output(format!("export failed: {e}"));
+                }
+                #[cfg(feature = "tex")]
+                if textured && is_glb {
+                    match tex::bake_file(out, &tex_dir, tex_fs) {
+                        Ok(Some(line)) => eprintln!("{line}"),
+                        Ok(None) => {}
+                        Err(e) => {
+                            // Never leave the unbaked GLB behind as if the export had worked.
+                            let _ = std::fs::remove_file(out);
+                            fail_output(format!("tex: {e}"))
+                        }
+                    }
+                }
+                #[cfg(feature = "tex")]
+                if scene_usd || scene_mtlx {
+                    match tex::scene_files(out, scene_usd, scene_mtlx) {
+                        Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
+                        Err(e) => fail_output(format!("usd/mtlx: {e}")),
+                    }
+                }
+            }
+            #[cfg(feature = "tex")]
+            if let Some(png) = render_path.take_if(|_| textured) {
+                if let Err(e) = tex::render(&scene, export_scene, &png, render_size, &render_view, camera_path.as_deref(), &tex_dir, tex_fs) {
+                    fail_output(format!("render failed: tex: {e}"));
                 }
             }
             if let Some(ref png) = render_path {
@@ -626,6 +796,9 @@ fn main() {
                         write_stdout_line(&crit);
                     }
                 }
+            }
+            if let Some(note) = dropped_note {
+                eprintln!("{note}");
             }
             if strict && !obs.ok {
                 process::exit(3);

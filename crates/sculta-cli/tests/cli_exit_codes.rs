@@ -116,6 +116,36 @@ fn output_write_errors_preserve_earlier_files_and_use_the_requested_format() {
 }
 
 #[test]
+fn out_without_scene_names_the_objects_left_out() {
+    let dir = std::env::temp_dir().join(format!("sculta_dropped_parts_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create test directory");
+    let glb = dir.join("a.glb");
+    let glb = glb.to_str().expect("GLB path");
+    let multi = "a = box(1,1,1)\nb = box(1,1,1, at=(3,0,0))\n\
+                 inst(cyl(0.1, 1), at=[(0,3,0), (1,3,0)], name=\"peg\")\nc = sphere(0.5, at=(6,0,0))\n";
+    let (code, stdout, stderr) = run_sculta(&["eval", "--out", glb, "-"], multi);
+    assert_eq!(code, 0, "{stderr}");
+    // last stderr line, after the observation; names what was left out and the fix
+    let last = stderr.lines().last().unwrap_or_default();
+    assert!(last.starts_with(&format!("WARN: {glb} holds only the last part 'c'")), "{stderr}");
+    assert!(last.contains("2 other part(s) [a, b]"), "{last}");
+    assert!(last.contains("2 instance(s) in 1 set(s) [peg]"), "{last}");
+    assert!(last.ends_with(&format!("sculta eval --scene --out {glb} -")), "{last}");
+    assert!(stdout.contains("OK"), "{stdout}");
+    // nothing to say with --scene, for a single part, or when nothing is written
+    for (args, src) in [
+        (vec!["eval", "--scene", "--out", glb, "-"], multi),
+        (vec!["eval", "--out", glb, "-"], "a = box(1,1,1)\n"),
+        (vec!["eval", "-"], multi),
+    ] {
+        let (code, _, stderr) = run_sculta(&args, src);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stderr.contains("holds only"), "{args:?}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn issue_145_closed_stdout_pipe_exits_cleanly_without_panic() {
     let bin = env!("CARGO_BIN_EXE_sculta");
 

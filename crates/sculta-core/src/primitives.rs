@@ -405,6 +405,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     }
     m.ensure_outward_winding();
     if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        revolve_wall_uvs(&mut m, &pts, closed_loop, segs, &band_faces);
         for (i, ni, fis) in band_faces {
             let (r0, z0) = pts[i];
             let (r1, z1) = pts[ni];
@@ -445,8 +446,110 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     Ok(m)
 }
 
+/// Metric UVs of a revolve's sloped walls (every band but the flat rings): `u` the angle times
+/// the largest radius (seam at -X, as for analytic surfaces), `v` the length along the profile,
+/// counted from the first profile point so that a vertical wall gets `v = z`. One `v` for the
+/// whole profile keeps a texture continuous from one band to the next; analytic cones restart
+/// their slant at every band, which turned a dense or curved profile into thin repeated strips.
+fn revolve_wall_uvs(m: &mut PolyMesh, pts: &[(f64, f64)], closed: bool, segs: usize, bands: &[(usize, usize, Vec<usize>)]) {
+    let n = pts.len();
+    let mut along = vec![0.0f64];
+    for k in 0..n {
+        let (a, b) = (pts[k], pts[(k + 1) % n]);
+        along.push(along[k] + (b.0 - a.0).hypot(b.1 - a.1));
+    }
+    let sv = if !closed && pts[n - 1].1 < pts[0].1 { -1.0 } else { 1.0 };
+    let z0 = pts[0].1;
+    // one radius for `u`, as a sphere does: `angle * r` at every ring would shear the texture
+    // wherever the radius changes along the profile; this squeezes it near the axis instead
+    let r_ref = pts.iter().map(|p| p.0).fold(0.0, f64::max);
+    // the profile point and the column of every vertex (poles have no column)
+    let mut where_: Vec<(usize, Option<usize>)> = vec![(0, None); m.verts.len()];
+    let mut vi = 0usize;
+    for (k, &(r, _)) in pts.iter().enumerate() {
+        if r <= 1e-7 {
+            where_[vi] = (k, None);
+            vi += 1;
+        } else {
+            for j in 0..segs {
+                where_[vi] = (k, Some(j));
+                vi += 1;
+            }
+        }
+    }
+    for (i, ni, fis) in bands {
+        if (pts[*ni].1 - pts[*i].1).abs() <= 1e-9 {
+            continue; // a flat ring keeps its planar frame
+        }
+        let wrap_band = closed && *ni == 0;
+        let mut uvs: Vec<Vec<[f64; 2]>> = Vec::with_capacity(fis.len());
+        for &fi in fis {
+            let corners: Vec<(usize, Option<usize>)> = m.faces[fi].verts.iter().map(|&v| where_[v]).collect();
+            // corner angles in [-pi, pi), unwrapped around the face so it never straddles the seam
+            let ang = |j: usize| {
+                let a = 2.0 * PI * j as f64 / segs as f64;
+                if a >= PI { a - 2.0 * PI } else { a }
+            };
+            let cols: Vec<f64> = corners.iter().filter_map(|c| c.1.map(ang)).collect();
+            let (lo, hi) = cols.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &c| (l.min(c), h.max(c)));
+            let straddles = hi - lo > PI;
+            let face_uv: Vec<[f64; 2]> = corners
+                .iter()
+                .map(|&(k, col)| {
+                    // a pole has no angle and r = 0, so its u is 0 whatever the angle
+                    let a = col.map_or(0.0, |j| {
+                        let a = ang(j);
+                        if straddles && a < 0.0 { a + 2.0 * PI } else { a }
+                    });
+                    let k_len = if wrap_band && k == 0 { along[n] } else { along[k] };
+                    [a * r_ref, z0 + sv * k_len]
+                })
+                .collect();
+            uvs.push(face_uv);
+        }
+        // u x v must be the outward normal: the faces are wound outward, so their uv polygon
+        // must turn counter-clockwise
+        let area: f64 = uvs.iter().map(|uv| (0..uv.len()).map(|c| { let (p, q) = (uv[c], uv[(c + 1) % uv.len()]); p[0] * q[1] - q[0] * p[1] }).sum::<f64>()).sum();
+        let su = if area < 0.0 { -1.0 } else { 1.0 };
+        for (&fi, uv) in fis.iter().zip(uvs) {
+            m.faces[fi].uvs = uv.iter().map(|c| [(c[0] * su) as f32, c[1] as f32]).collect();
+        }
+    }
+}
+
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
 /// joints (see `add_sweep_rings`).
+/// Cumulative length along `pts` at each point, plus the closing length when `closed`
+/// (index n): the `u` of a swept wall in metres.
+pub(crate) fn path_lengths(pts: &[Vec3], closed: bool) -> Vec<f64> {
+    let mut s = vec![0.0];
+    for w in pts.windows(2) {
+        s.push(s[s.len() - 1] + (w[1] - w[0]).len());
+    }
+    if closed {
+        s.push(s[s.len() - 1] + (pts[0] - pts[pts.len() - 1]).len());
+    }
+    s
+}
+
+/// Cumulative perimeter around a closed 2D loop at each point, plus the full perimeter (index
+/// n): the `v` of a swept wall in metres.
+pub(crate) fn loop_lengths(pts: &[(f64, f64)]) -> Vec<f64> {
+    let mut s = vec![0.0];
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        s.push(s[i] + ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt());
+    }
+    s
+}
+
+/// UVs (metres) of the wall quad between rings i, i+1 and profile points j, j+1: `u` the
+/// length along the path, `v` the perimeter around the section (stitches, stripes, dashes).
+pub(crate) fn wall_uvs(along: &[f64], around: &[f64], i: usize, j: usize) -> Vec<[f32; 2]> {
+    let (u0, u1, v0, v1) = (along[i] as f32, along[i + 1] as f32, around[j] as f32, around[j + 1] as f32);
+    vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]]
+}
+
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
     if !radius.is_finite() || radius <= 1e-9 {
         return Err(format!("tube requires radius > 0 (got {radius})"));
@@ -492,6 +595,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         .collect();
     let mut m = PolyMesh::new();
     let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, "tube", &|_| circle.clone())?;
+    let (along, around) = (path_lengths(points, closed), loop_lengths(&circle));
 
     let seg_count = if closed { n } else { n - 1 };
     let mut seg_face_ranges: Vec<(usize, usize, Vec3, Vec3)> = Vec::with_capacity(seg_count);
@@ -500,11 +604,12 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         let f_start = m.faces.len();
         for j in 0..ring_segs {
             let nj = (j + 1) % ring_segs;
-            m.add_face(
+            let fi = m.add_face(
                 smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]],
                 op_id,
                 Some("tube"),
             );
+            m.faces[fi].uvs = wall_uvs(&along, &around, i, j);
         }
         let axis = (points[ni] - points[i]).normalized();
         seg_face_ranges.push((f_start, m.faces.len(), points[i], axis));
@@ -1317,17 +1422,19 @@ pub fn make_sweep(
     let n = path.len();
     let mut m = PolyMesh::new();
     let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|_| prof.clone())?;
+    let (along, around) = (path_lengths(path, closed), loop_lengths(&prof));
 
     let seg_count = if closed { n } else { n - 1 };
     for i in 0..seg_count {
         let ni = (i + 1) % n;
         for j in 0..np {
             let nj = (j + 1) % np;
-            m.add_face(
+            let fi = m.add_face(
                 smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]],
                 op_id,
                 Some("sweep"),
             );
+            m.faces[fi].uvs = wall_uvs(&along, &around, i, j);
         }
     }
     if !closed {

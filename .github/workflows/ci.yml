@@ -27,6 +27,8 @@ jobs:
           cargo test --locked --release
           -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+      - name: Run texture engine tests (sculta-tex, CLI with tex)
+        run: cargo test --locked --release -p sculta-tex -p sculta-cli --features sculta-cli/tex
 
   wasm-npm-smoke:
     name: WASM & npm smoke

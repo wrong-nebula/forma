@@ -1,0 +1,4 @@
+# Glossy white ball
+size 128 tile
+base = rgb(0.95,0.94,0.9)*(0.96 + 0.06*fbm(pos*20, oct=3))
+rough = 0.1

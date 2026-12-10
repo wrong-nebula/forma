@@ -1,0 +1,108 @@
+# Textured store shelf (single-sided gondola) - Sculta + sculta-tex (port of a forma-tex shelf)
+# Frame: Z up, -Y = front (customer side). Units: mm.
+units("mm")
+
+# ---------- Parameters ----------
+W  = 1000      # upright spacing
+H  = 1900      # upright height
+UP_X = 60      # upright section
+UP_Y = 30
+BACK_Y = 200   # back plane (centre of uprights / panel)
+SD = 400       # shelf depth
+SW = 930       # shelf width
+SH = 30        # shelf tray height
+T  = 1.5       # sheet thickness
+Z1 = 520       # shelf tops
+Z2 = 860
+Z3 = 1200
+Z4 = 1540
+ZB = 180       # base shelf top
+SY = BACK_Y - 15 - SD / 2   # shelf centre Y
+FY = SY - SD / 2            # shelf front edge
+
+# ---------- Feet + plinth ----------
+feet = cyl(16, 22, segs=24, z0=0)
+  | array(2, (900, 0, 0)) | array(2, (0, 400, 0))
+  | move(-450, -200, 0)
+  | mat("rubber", color=(0.08,0.08,0.08), roughness=0.9)
+plinth = box(940, 450, 130, z0=20)
+  | cut(box(940-2*T, 450-2*T, 130), at=(0, 0, 20+65-T))
+  | mat("anthracite", tex="painted_steel.ftex", tile=500, tint="#2b2d31", wear=0.9)
+
+# ---------- Uprights: 60x30 tubes, double rack ----------
+_slots = box(6, 12, 22) | array(2, (30, 0, 0)) | array(34, (0, 0, 50))
+def upright(x) = box(UP_X, UP_Y, H, z0=0)
+  | cut(box(UP_X-4, UP_Y-4, H+20, z0=-10))
+  | cut(_slots, at=(-15, -UP_Y/2, 220))
+  | move(x, BACK_Y, 0)
+  | mat("lacquered_steel", tex="painted_steel.ftex", tile=500)
+upright_l = upright(-W/2)
+upright_r = upright(W/2)
+
+# ---------- Perforated back panel (pegboard, 22 x 40 square 7x7 holes) ----------
+_holes = box(7, 40, 7) | array(22, (40, 0, 0)) | array(40, (0, 0, 40))
+back = box(W - UP_X + 2, 12, 1700, z0=150, at=(0, BACK_Y, 0))
+  | cut(_holes, at=(-420, BACK_Y, 200))
+  | mat("lacquered_steel", tex="painted_steel.ftex", tile=500)
+
+# ---------- Shelves: sheet-metal tray open underneath ----------
+_tray = box(SW, SD, SH) | cut(box(SW-2*T, SD-2*T, SH), at=(0, 0, -T))
+def shelf(z) = _tray | move(0, SY, z - SH/2)
+  | mat("lacquered_steel", tex="painted_steel.ftex", tile=500)
+base_shelf = shelf(ZB)
+shelf_1 = shelf(Z1)
+shelf_2 = shelf(Z2)
+shelf_3 = shelf(Z3)
+shelf_4 = shelf(Z4)
+
+# ---------- Label holders (C profile, 5 levels) ----------
+_rail = box(SW, 22, 38) | cut(box(SW+10, 12, 30), at=(0, -6, 0))
+rails = _rail | array(5, (0, 0, 340)) | move(0, FY - 11, ZB - 19)
+  | mat("price_tag", tex="price_tag.ftex", layout="main", price0=["0,99","1,49","2,99","3,49","5,90"])
+
+# ---------- Triangular brackets (2 per shelf) ----------
+_bracket = extrude2d([(0,-200),(0,185),(150,185)], 0, 3) | rot(0, 90, 0)
+_pair = _bracket | add(_bracket, at=(SW - 7, 0, 0))
+brackets = _pair | move(-SW/2 + 2, 0, Z1 - SH)
+  | add(_pair, at=[(-SW/2 + 2, 0, Z1 - SH + i*340) for i in range(1, 4)])
+  | mat("lacquered_steel", tex="painted_steel.ftex", tile=500)
+
+# ---------- Header with sign ----------
+header = box(W + UP_X, 30, 240, z0=H, at=(0, BACK_Y, 0))
+  | mat("sign_red", color=(0.75,0.08,0.10), roughness=0.35)
+sign = text3d("GROCERY", height=120, depth=8)
+  | rot(90, 0, 0)
+  | move(0, BACK_Y - 15 + 0.5, H + 120)
+  | mat("white", color=(1,1,1), roughness=0.3)
+
+# ---------- Products ----------
+# Base: water packs (3 x 2)
+packs = box(270, 180, 300) | array(3, (300, 0, 0)) | array(2, (0, 190, 0))
+  | move(-300, SY - 95, ZB + 150)
+  | mat("water_pack", color=(0.55,0.78,0.95,0.85), roughness=0.15, transmission=0.4)
+
+# Shelf 1: tins (11 x 4)
+cans = cyl(37, 110, segs=28, z0=0) | bevel(top_rim, 2)
+  | array(11, (80, 0, 0)) | array(4, (0, 85, 0))
+  | move(-400, SY - 130, Z1)
+  | mat("can", tex="tin_can.ftex",
+      col=["#c0392b","#c0392b","#c0392b","#c0392b","#2e8b3a","#2e8b3a","#2e8b3a","#2e8b3a","#e6b422","#e6b422","#e6b422"],
+      brand=["TOMATOES","TOMATOES","TOMATOES","TOMATOES","PEAS","PEAS","PEAS","PEAS","CORN","CORN","CORN"])
+  | mat("lid", faces="top", color=(0.85,0.85,0.87), metallic=0.6, roughness=0.45)
+
+# Shelf 2: cereal (4 x 4)
+cereals = box(190, 70, 280, z0=0) | array(4, (225, 0, 0)) | array(4, (0, 90, 0))
+  | move(-337.5, SY - 135, Z2)
+  | mat("cereal", tex="cereal_box.ftex", col=["#f2b705","#2a6fdb","#e85d1a","#7a3fb0"], brand=["CROC","MUESLI","CHOCO","FIBRA"])
+
+# Shelf 3: bottles (11 x 4)
+bottles = revolve([(0,0),(36,0),(38,6),(38,190),(30,225),(14,250),(14,280),(0,280)], segs=28)
+  | array(11, (82, 0, 0)) | array(4, (0, 85, 0))
+  | move(-410, SY - 127.5, Z3)
+  | mat("bottle", color=(0.10,0.45,0.20,0.9), roughness=0.1, transmission=0.6)
+
+# Shelf 4: jars (10 x 4)
+jars = cyl(40, 120, segs=28, z0=0) | add(cyl(36, 18, segs=28, z0=118))
+  | array(10, (90, 0, 0)) | array(4, (0, 90, 0))
+  | move(-405, SY - 135, Z4)
+  | mat("jar", color=(0.80,0.20,0.45), roughness=0.4)

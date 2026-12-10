@@ -32,6 +32,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         for tri in mesh.triangulate_face(fi) {
             let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
+            cur.faces[nf].inst = f.inst;
             cur.faces[nf].tags = f.tags.clone();
         }
     }
@@ -73,6 +74,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
                 let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
                 next.faces[nf].mat_id = f.mat_id;
+                next.faces[nf].inst = f.inst;
                 next.faces[nf].tags = f.tags.clone();
             }
         }
@@ -86,6 +88,18 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
 /// When `open_top == true` on a closed solid, removes top faces (`normal.z > 0.85` at `z_max`) first,
 /// then offsets the remaining shell along exact vertex pseudonormals and bridges the rim cleanly.
 pub fn solidify_mesh(
+    mesh: &PolyMesh,
+    thickness: f64,
+    offset: f64,
+    open_top: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let mut out = solidify_impl(mesh, thickness, offset, open_top, op_id)?;
+    out.inherit_inst(mesh);
+    Ok(out)
+}
+
+fn solidify_impl(
     mesh: &PolyMesh,
     thickness: f64,
     offset: f64,
@@ -226,6 +240,7 @@ pub fn solidify_mesh(
         }
         let ofi = out.add_face(ov, op_id, Some("outer"));
         out.faces[ofi].mat_id = f.mat_id;
+        out.faces[ofi].inst = f.inst;
         for t in &f.tags { out.faces[ofi].add_tag(t.clone()); }
         if let Some(sr) = f.surface {
             let oid = if sr.same_sense {
@@ -242,6 +257,7 @@ pub fn solidify_mesh(
         iv.reverse();
         let ifi = out.add_face(iv, op_id, Some("cavity"));
         out.faces[ifi].mat_id = f.mat_id;
+        out.faces[ifi].inst = f.inst;
         if let Some(sr) = f.surface {
             let iid = if sr.same_sense {
                 inner_surf_map.get(sr.id as usize).copied().flatten()
@@ -369,7 +385,7 @@ fn clip_and_cap_wall_z(
     orig_to_wall: &mut [Option<usize>],
     z_plane: f64,
     keep_above: bool,
-    cap_mat_id: u16,
+    (cap_mat_id, cap_inst): (u16, u32),
     op_id: u32,
 ) -> Option<(PolyMesh, Vec<Vec3>)> {
     let bb = wall.aabb();
@@ -432,7 +448,7 @@ fn clip_and_cap_wall_z(
         }
         let tri = [f.verts[0], f.verts[1], f.verts[2]];
         let orig_n = orig_normals[fi];
-        let mat_id = f.mat_id;
+        let (mat_id, inst) = (f.mat_id, f.inst);
         let emit = |out: &mut PolyMesh, out_normals: &mut Vec<Vec3>, a: usize, b: usize, c: usize| -> bool {
             if a == b || b == c || c == a {
                 return true;
@@ -444,6 +460,7 @@ fn clip_and_cap_wall_z(
             }
             let id = out.add_face(smallvec![a, b, c], op_id, None);
             out.faces[id].mat_id = mat_id;
+            out.faces[id].inst = inst;
             out_normals.push(orig_n);
             true
         };
@@ -631,6 +648,7 @@ fn clip_and_cap_wall_z(
         for [a, b, c] in cap_tris {
             let fi = out.add_face(smallvec![a, b, c], op_id, None);
             out.faces[fi].mat_id = cap_mat_id;
+            out.faces[fi].inst = cap_inst;
             out_normals.push(dir);
         }
     }
@@ -739,7 +757,7 @@ fn solidify_trimmed_z_caps(
     let mut wall_orig_normals: Vec<Vec3> = Vec::with_capacity(side_faces.len() * 2);
     for &fi in &side_faces {
         let f = &mesh.faces[fi];
-        let mat_id = f.mat_id;
+        let (mat_id, inst) = (f.mat_id, f.inst);
         for [a, b, c] in mesh.triangulate_face(fi) {
             let orig_n = (mesh.verts[b] - mesh.verts[a])
                 .cross(mesh.verts[c] - mesh.verts[a])
@@ -758,19 +776,20 @@ fn solidify_trimmed_z_caps(
             }
             let nfi = wall.add_face(smallvec![tv[0], tv[1], tv[2]], op_id, None);
             wall.faces[nfi].mat_id = mat_id;
+            wall.faces[nfi].inst = inst;
             wall_orig_normals.push(orig_n);
         }
     }
 
     if let Some(zf) = z_floor {
-        let bot_mat = mesh.faces[bot_faces[0]].mat_id;
+        let bot_mat = (mesh.faces[bot_faces[0]].mat_id, mesh.faces[bot_faces[0]].inst);
         let (clipped, normals) =
             clip_and_cap_wall_z(&wall, &wall_orig_normals, &mut orig_to_wall, zf, true, bot_mat, op_id)?;
         wall = clipped;
         wall_orig_normals = normals;
     }
     if let Some(zc) = z_ceil {
-        let top_mat = mesh.faces[top_faces[0]].mat_id;
+        let top_mat = (mesh.faces[top_faces[0]].mat_id, mesh.faces[top_faces[0]].inst);
         let (clipped, normals) =
             clip_and_cap_wall_z(&wall, &wall_orig_normals, &mut orig_to_wall, zc, false, top_mat, op_id)?;
         wall = clipped;
@@ -802,6 +821,7 @@ fn solidify_trimmed_z_caps(
         }
         let ofi = out.add_face(ov, op_id, Some("outer"));
         out.faces[ofi].mat_id = f.mat_id;
+        out.faces[ofi].inst = f.inst;
         for t in &f.tags {
             out.faces[ofi].add_tag(t.clone());
         }
@@ -825,6 +845,7 @@ fn solidify_trimmed_z_caps(
         iv.reverse();
         let ifi = out.add_face(iv, op_id, Some("cavity"));
         out.faces[ifi].mat_id = f.mat_id;
+        out.faces[ifi].inst = f.inst;
     }
 
     for (&(a, b), &cnt) in &dir_count {

@@ -574,12 +574,15 @@ pub fn make_sweep_advanced(
     })?;
 
     let seg_count = if closed { n } else { n - 1 };
+    let (along, around) = (crate::primitives::path_lengths(path, closed), crate::primitives::loop_lengths(&prof));
     let np = prof.len();
     for i in 0..seg_count {
         let ni = (i + 1) % n;
         for j in 0..np {
             let nj = (j + 1) % np;
-            m.add_face(smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]], op_id, Some("sweep"));
+            let fi = m.add_face(smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]], op_id, Some("sweep"));
+            // metric uvs: along the path, around the (unscaled) section
+            m.faces[fi].uvs = crate::primitives::wall_uvs(&along, &around, i, j);
         }
     }
     if !closed {

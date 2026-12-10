@@ -223,7 +223,7 @@ fn test_native_cli_multipart_scene_ergonomics_and_spec() {
         steam = sphere(0.5, at=(0, 0, 1.2)) | mat("steam", color=(1, 1, 1), alpha=0.25)
     "#;
 
-    // 1. Omitting --scene on a multi-part export emits a clear NOTE on stderr
+    // 1. Omitting --scene on a multi-part export ends stderr with a WARN naming the part left out
     let single_glb = dir.join("single.glb");
     let mut child = Command::new(bin)
         .args(["eval", "--out", single_glb.to_str().unwrap()])
@@ -237,7 +237,7 @@ fn test_native_cli_multipart_scene_ergonomics_and_spec() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("NOTE:") && stderr.contains("--scene"),
+        stderr.trim_end().lines().last().is_some_and(|l| l.starts_with("WARN:") && l.contains("[floor]") && l.contains("--scene")),
         "expected --scene hint on stderr, got: {stderr}"
     );
 

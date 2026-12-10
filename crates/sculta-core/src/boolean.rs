@@ -47,11 +47,12 @@ struct Tri {
     aabb: Aabb,
 }
 
-/// Cold per-triangle provenance (`24 B`), touched only when emitting kept fragments of `src_tris`.
+/// Cold per-triangle provenance (`32 B`), touched only when emitting kept fragments of `src_tris`.
 #[derive(Debug, Clone, Copy, Default)]
 struct TriMeta {
     tag_idx: u32,
     mat_id: u16,
+    inst: u32,
     surface: Option<SurfaceRef>,
     lineage: LineageId,
 }
@@ -772,6 +773,7 @@ struct OutTri {
     tag_idx: u32,
     lineage: LineageId,
     mat_id: u16,
+    inst: u32,
     surface: Option<SurfaceRef>,
 }
 
@@ -785,7 +787,7 @@ fn emit_poly_tris(
     flip: bool,
     tag_idx: u32,
     lineage: LineageId,
-    mat_id: u16,
+    (mat_id, inst): (u16, u32),
     surface: Option<SurfaceRef>,
     out: &mut Vec<OutTri>,
 ) {
@@ -835,7 +837,7 @@ fn emit_poly_tris(
         let area2 = (b - a).cross(c - a).len();
         let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
         if area2 / max_e > 1e-8 {
-            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, surface });
+            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, inst, surface });
         }
         return;
     }
@@ -865,7 +867,7 @@ fn emit_poly_tris(
         let c = pts[(best_i + 1) % k];
         if best_h > 1e-8 {
             let v = if flip { [a, c, b] } else { [a, b, c] };
-            out.push(OutTri { v, tag_idx, lineage, mat_id, surface });
+            out.push(OutTri { v, tag_idx, lineage, mat_id, inst, surface });
         }
         pts.remove(best_i);
     }
@@ -873,7 +875,7 @@ fn emit_poly_tris(
     let area2 = (b - a).cross(c - a).len();
     let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
     if area2 / max_e > 1e-8 {
-        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, surface });
+        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, inst, surface });
     }
 }
 
@@ -932,6 +934,7 @@ fn extract_tris(
         let tm = TriMeta {
             tag_idx: tid,
             mat_id: mid,
+            inst: f.inst,
             surface: surf,
             lineage: f.lineage,
         };
@@ -1270,6 +1273,7 @@ fn push_out_tri(m: &TriMeta, v: [Vec3; 3], flip: bool, out: &mut Vec<OutTri>) {
         tag_idx: m.tag_idx,
         lineage: m.lineage,
         mat_id: m.mat_id,
+        inst: m.inst,
         surface,
     });
 }
@@ -1456,7 +1460,7 @@ fn process_csg_side(
                     flip,
                     tm.tag_idx,
                     tm.lineage,
-                    tm.mat_id,
+                    (tm.mat_id, tm.inst),
                     tm.surface,
                     &mut out_tris,
                 );
@@ -2418,6 +2422,7 @@ fn extract_tris_of(
         let tm = TriMeta {
             tag_idx: tid,
             mat_id: f.mat_id,
+            inst: f.inst,
             surface: f.surface,
             lineage: f.lineage,
         };
@@ -2507,6 +2512,7 @@ fn assemble_clean_mesh(
         }
         let mut f = Face::new(SmallVec::from_slice(&[i0, i1, i2]), ot.lineage, ot.tag_idx);
         f.mat_id = ot.mat_id;
+        f.inst = ot.inst;
         f.surface = ot.surface;
         m.faces.push(f);
     }
@@ -2649,6 +2655,7 @@ fn seal_micro_tri_holes(mesh: &mut PolyMesh, fz: &Frozen) -> bool {
             let src = &mesh.faces[src_fi];
             let mut nf_face = Face::new(SmallVec::from_slice(&[a, c, b]), src.lineage, src.op_id);
             nf_face.mat_id = src.mat_id;
+            nf_face.inst = src.inst;
             nf_face.surface = src.surface;
             mesh.faces.push(nf_face);
             used[i0] = true;
@@ -4990,6 +4997,29 @@ fn boolean_op_unchecked_core(
             Provenance::default(),
             None,
         ));
+    }
+    // `a` in pieces whose joint box holds `b` but none of which reaches it (the fourth of four
+    // seams joined round a bag): the kernel would rebuild every face and drop their UVs
+    if op != BoolOp::Intersect {
+        let a = a_op.as_ref();
+        let groups = connected_face_groups(a);
+        if groups.len() > 1
+            && groups.iter().all(|g| {
+                let mut bb = Aabb::empty();
+                for &fi in g {
+                    for &vi in &a.faces[fi].verts {
+                        bb.include(a.verts[vi]);
+                    }
+                }
+                !bb.overlaps(&bb_b, rel_eps)
+            })
+        {
+            let mut out = a.clone();
+            if op == BoolOp::Union {
+                out.append_mesh(b);
+            }
+            return Ok((out, Provenance::default(), None));
+        }
     }
 
     // The kernel's weld/coplanarity tolerances are absolute in normalized space, so they must

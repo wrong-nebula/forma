@@ -140,7 +140,7 @@ pub extern "C" fn sculta_spec(dialect: u32, gbnf: u32) -> u32 {
     STATE.with(|st| st.borrow_mut().set_ok_str(text))
 }
 
-/// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|remesh|scene`).
+/// Return progressive on-demand domain spec for `topic` (`deform|curves|uv|remesh|scene|tex`).
 ///
 /// # Safety
 ///
@@ -303,7 +303,11 @@ pub unsafe extern "C" fn sculta_session_eval_with_unit(
         };
         scene.strict_manifold = strict != 0;
         match eval_script_with_unit(scene, d, &code, unit) {
-            Ok(obs) => {
+            Ok(mut obs) => {
+                if scene.has_tex_materials() {
+                    // Procedural textures need the native `sculta-tex` crate: exports keep `color=`.
+                    obs.warnings.push("tex= ignored: built without feature \"tex\"".into());
+                }
                 let payload = serde_json::to_string(&obs).unwrap_or_else(|e| {
                     json!({ "ok": false, "text": format!("ERR: {e}") }).to_string()
                 });

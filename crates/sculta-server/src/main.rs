@@ -117,7 +117,7 @@ fn parse_args() -> Config {
                      USAGE: sculta-server [--bind 127.0.0.1:8080] [--workers 4]\n\
                      ENDPOINTS:\n\
                        GET  /health\n\
-                       GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene]\n\
+                       GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene|tex]\n\
                        POST /v1/eval\n\
                        POST /v1/process"
                 );
@@ -272,10 +272,15 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         }
     }
 
-    let obs = match eval_script(&mut scene, dialect, code) {
+    let mut obs = match eval_script(&mut scene, dialect, code) {
         Ok(o) => o,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
+    if scene.has_tex_materials() {
+        // Procedural textures need the opt-in `sculta-tex` crate: exports keep the flat `color=`.
+        obs.warnings.push(TEX_IGNORED.into());
+        obs.text.push_str(&format!("\n{TEX_IGNORED}"));
+    }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if format == "text" {
@@ -324,6 +329,9 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         Err(e) => HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
     }
 }
+
+/// Notice for scripts using `mat(tex=...)`: this worker is built without procedural textures.
+const TEX_IGNORED: &str = "tex= ignored: built without feature \"tex\"";
 
 fn handle_process(body: &[u8]) -> HttpResponse {
     let t0 = Instant::now();
@@ -689,6 +697,18 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn textured_materials_warn_and_export_flat() {
+        let code = r#"p = box(1, 1, 1) | mat("m", color=(1,0,0), tex="tiles.ftex")"#;
+        let r = handle_eval(json!({ "code": code }).to_string().as_bytes());
+        let body: Value = serde_json::from_slice(&r.body).expect("json body");
+        assert_eq!(r.status, 200, "{body}");
+        assert_eq!(body["warnings"][0].as_str(), Some(TEX_IGNORED), "{body}");
+        let r = handle_eval(json!({ "code": code, "format": "step" }).to_string().as_bytes());
+        assert_eq!(r.status, 200);
+        assert!(String::from_utf8_lossy(&r.body).contains("COLOUR_RGB('m',1.0"));
+    }
 
     #[test]
     fn read_line_limited_handles_multibyte_utf8_across_buffer_chunks() {

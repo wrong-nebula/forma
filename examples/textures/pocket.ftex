@@ -1,0 +1,7 @@
+# Wheel pocket floor: red/black lacquer, green for 0
+size 128 tile
+param tint = #b3121b
+param label = 1
+n = fbm(pos*30, oct=3)
+base = mix(tint, #0b7a2e, step(label, 0.5))*(0.9 + 0.15*n)
+rough = 0.2 + 0.08*n

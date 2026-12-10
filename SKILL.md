@@ -27,7 +27,7 @@ Connect `sculta-mcp` (native binary) or `npx -y -p sculta-3d sculta-mcp` (zero-i
 ```
 Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
 - `eval` — Run transactional `Sculta-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
-- `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
+- `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"|"tex"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
 - `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
 
@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 Use either the compiled native binary (`sculta`) or the cross-platform npm CLI (`npx -y sculta-3d`):
 ```bash
 sculta spec                                       # Print ~485-token core language reference
-sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
+sculta spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene | tex
 sculta spec --gbnf                                # Print GBNF grammar for constrained decoding
 sculta lint --json script.sculta                   # Deterministic Layer A lint + contact graph
 
@@ -121,6 +121,14 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
   - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
   - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+  - `tex`: procedural textures — `mat("oak", tex="oak.ftex"|"inline .ftex", seed=3, tile=0.6, <param>=v|[per-instance list])`
+
+### Procedural textures (`.ftex`, opt-in feature `tex`)
+
+- `mat(name, tex="f.ftex", seed=, variants=, tile=, size=, order=, ...)`: `tex` is a path or inline source (contains `=`); `tile` = length of one tile in script units.
+- Any other kwarg overrides a `.ftex` `param`: scalar = constant, list = one value per instance (`tint=["#111","#b00"]`, `label=[0,32,15]`).
+- Instance ids follow `at=[...]` / `array` / `radial` copy order (row-major when nested); copy k takes `list[k % len]`.
+- Baked into `.glb` by builds with `--features tex` (flat `color` otherwise). Load `sculta spec --topic tex` first; full `.ftex` spec: `sculta tex --spec`.
 
 ---
 

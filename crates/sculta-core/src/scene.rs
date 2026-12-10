@@ -369,48 +369,12 @@ impl Scene {
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
-        if !self.allow_fs_import {
-            return Err(format!(
-                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
-            ));
-        }
-        let target = Path::new(path_or_key);
-        let extra_roots = self.fs_import_roots();
-        if self.fs_import_root.is_none() && extra_roots.is_empty() {
-            return Ok(target.to_owned());
-        }
-        let canon_file = std::fs::canonicalize(target)
-            .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
-        if let Some(root) = &self.fs_import_root {
-            let canon_root = std::fs::canonicalize(root)
-                .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
-            if canon_file.starts_with(&canon_root) {
-                return Ok(canon_file);
-            }
-            if extra_roots.is_empty() {
-                return Err(format!(
-                    "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
-                    root.display()
-                ));
-            }
-        }
-        for root in extra_roots {
-            if let Ok(canon_root) = std::fs::canonicalize(root) {
-                if canon_file.starts_with(&canon_root) {
-                    return Ok(canon_file);
-                }
-            }
-        }
-        let list: Vec<String> = self
-            .fs_import_root
-            .iter()
-            .chain(extra_roots.iter())
-            .map(|r| r.display().to_string())
-            .collect();
-        Err(format!(
-            "filesystem import path '{path_or_key}' is outside the allowed --root folder(s): {}",
-            list.join(", ")
-        ))
+        resolve_confined_path(
+            Path::new(path_or_key),
+            self.allow_fs_import,
+            self.fs_import_root.as_deref(),
+            self.fs_import_roots(),
+        )
     }
 
     /// Read a GLB as named, static CAD parts. Positions use the current scene's unit.
@@ -1175,6 +1139,50 @@ impl Scene {
         Ok(inv)
     }
 
+    /// True when a part or instance has a procedural-texture material (`mat(tex=...)`).
+    pub fn has_tex_materials(&self) -> bool {
+        let tex = |m: &PolyMesh| m.materials.iter().any(|m| m.tex.is_some());
+        self.parts.values().any(|p| tex(&p.mesh)) || self.instances.values().flatten().any(|i| tex(&i.mesh))
+    }
+
+    /// Every material of the parts then the instance prototypes (each in name order).
+    pub fn materials(&self) -> impl Iterator<Item = &crate::mesh::Material> {
+        let parts = self.parts.values().flat_map(|p| p.mesh.materials.iter());
+        let insts = self.instances.values().flatten().flat_map(|i| i.mesh.materials.iter());
+        parts.chain(insts)
+    }
+
+    /// Rewrite the materials of every part and instance prototype in place (export-time overrides,
+    /// e.g. the flat colour of procedural textures). Geometry, caches and history are untouched.
+    pub fn map_materials(&mut self, mut f: impl FnMut(&mut crate::mesh::Material)) {
+        let mut remap = |mesh: &Arc<PolyMesh>| {
+            let mut mats = mesh.materials.clone();
+            mats.iter_mut().for_each(&mut f);
+            (mats != mesh.materials).then(|| {
+                let mut m = (**mesh).clone();
+                m.materials = mats;
+                Arc::new(m)
+            })
+        };
+        for part in self.parts.values_mut() {
+            if let Some(mesh) = remap(&part.mesh) {
+                let (ov, ix) = (part.overlap.get().copied(), part.self_ix.get().copied());
+                *part = Arc::new(CachedPart::new(mesh, part.inv.clone(), part.certs, ov, ix));
+            }
+        }
+        // Instances share prototypes: rewrite each distinct prototype once.
+        let mut done: Vec<(*const PolyMesh, Arc<PolyMesh>)> = Vec::new();
+        for inst in self.instances.values_mut().flatten() {
+            let key = Arc::as_ptr(&inst.mesh);
+            if let Some((_, m)) = done.iter().find(|(k, _)| *k == key) {
+                inst.mesh = Arc::clone(m);
+            } else if let Some(m) = remap(&inst.mesh) {
+                done.push((key, Arc::clone(&m)));
+                inst.mesh = m;
+            }
+        }
+    }
+
     /// Record that `name` was consumed as a boolean or in-place refinement operand of another part.
     /// Consumed helper parts are skipped by default in `Scene::lint` unless `include_consumed_helpers` is set.
     pub fn mark_consumed_operand(&mut self, name: &str) {
@@ -1324,6 +1332,11 @@ impl Scene {
         self.instances.values().map(Vec::len).sum()
     }
 
+    /// Names of the instance sets (`inst()`), sorted.
+    pub fn instance_set_names(&self) -> Vec<&str> {
+        self.instances.keys().map(String::as_str).collect()
+    }
+
     // --- High-level modeling commands ---
 
     pub fn add_box(&mut self, name: &str, sx: f64, sy: f64, sz: f64, at: Vec3) -> Result<MeshInvariants, SceneError> {
@@ -1444,8 +1457,23 @@ impl Scene {
         let a_certs = self.part_certificates_for_arc(target, &a);
         let b = Arc::clone(self.get_part(other)?);
         let op = self.next_op();
-        let (res, certs) = boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
+        // A cut/intersect tool must not leak its instance ids onto the walls it leaves behind.
+        let mut b = b;
+        if op_kind != BoolOp::Union && b.max_inst() != 0 {
+            Arc::make_mut(&mut b).faces.iter_mut().for_each(|f| f.inst = 0);
+        } else if op_kind == BoolOp::Union && b.max_inst() != 0 {
+            // Added copies number after the target's own copies so ids never collide.
+            let offset = a.max_inst();
+            if offset != 0 {
+                Arc::make_mut(&mut b).offset_inst(offset);
+            }
+        }
+        let (mut res, certs) = boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
             .map_err(SceneError::OpFailed)?;
+        if op_kind != BoolOp::Union {
+            // Walls a cut/intersect leaves behind belong to the target copy they bound.
+            res.inherit_inst(&a);
+        }
         let inv = self.set_part_certified(target, res, Some(certs))?;
         if !keep_other && target != other {
             self.parts.remove(other);
@@ -2016,6 +2044,58 @@ impl Scene {
             contacts,
         }
     }
+}
+
+/// A file a script may read: `target` itself when file access is unconfined, else its
+/// canonical path, which must lie in `root` (the CLI's `--allow-import-dir`) or one of
+/// `extra_roots` (the MCP's `--root`). Shared by every reader of user paths (imports, `.ftex`).
+pub fn resolve_confined_path(
+    target: &Path,
+    allow: bool,
+    root: Option<&Path>,
+    extra_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let path_or_key = target.display();
+    if !allow {
+        return Err(format!(
+            "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+        ));
+    }
+    if root.is_none() && extra_roots.is_empty() {
+        return Ok(target.to_owned());
+    }
+    let canon_file = std::fs::canonicalize(target)
+        .map_err(|e| format!("cannot resolve import path '{path_or_key}': {e}"))?;
+    if let Some(root) = root {
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|e| format!("invalid filesystem import root '{}': {e}", root.display()))?;
+        if canon_file.starts_with(&canon_root) {
+            return Ok(canon_file);
+        }
+        if extra_roots.is_empty() {
+            return Err(format!(
+                "filesystem import path '{path_or_key}' escapes allowed directory '{}'",
+                root.display()
+            ));
+        }
+    }
+    for r in extra_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(r) {
+            if canon_file.starts_with(&canon_root) {
+                return Ok(canon_file);
+            }
+        }
+    }
+    let list: Vec<String> = root
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(extra_roots.iter().cloned())
+        .map(|r| r.display().to_string())
+        .collect();
+    Err(format!(
+        "filesystem import path '{path_or_key}' is outside the allowed --root folder(s): {}",
+        list.join(", ")
+    ))
 }
 
 #[cfg(test)]

@@ -416,16 +416,33 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                     _ => BoolOp::Intersect,
                 };
                 if is_prim_kw(tokens[2]) {
-                    let (prim_mesh, _, placements) = parse_prim(scene, &tokens, 2, line)?;
+                    let (mut prim_mesh, _, placements) = parse_prim(scene, &tokens, 2, line)?;
+                    if cmd != "add" {
+                        // Cut/intersect tools must not leak instance ids onto the result.
+                        prim_mesh.faces.iter_mut().for_each(|f| f.inst = 0);
+                    }
                     let mut cur = (**scene.get_part(target).map_err(|e| format!("line {line}: {e}"))?).clone();
-                    for p in placements {
+                    // Added copies keep an instance id (order of `@ p, p, ...`) for per-instance textures.
+                    let tag = cmd == "add" && placements.len() > 1;
+                    // Added copies number after the target's own copies so ids never collide.
+                    let offset = cur.max_inst();
+                    for (k, p) in placements.into_iter().enumerate() {
                         let mut inst = prim_mesh.clone();
                         if p.len_sq() > 1e-12 {
                             inst.translate(p);
                         }
+                        if tag {
+                            inst.tag_copy(k as u32, 1);
+                            inst.offset_inst(offset);
+                        }
                         let op_id = scene.next_op();
-                        cur = sculta_core::boolean::boolean_op(&cur, &inst, op_kind, None, op_id)
+                        let mut next = sculta_core::boolean::boolean_op(&cur, &inst, op_kind, None, op_id)
                             .map_err(|e| format!("line {line}: {e}"))?;
+                        if cmd != "add" {
+                            // Walls a cut/intersect leaves behind belong to the target copy they bound.
+                            next.inherit_inst(&cur);
+                        }
+                        cur = next;
                     }
                     scene.set_part(target, cur).map_err(|e| format!("line {line}: {e}"))?;
                 } else {

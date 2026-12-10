@@ -1,0 +1,9 @@
+# Label holder: yellow strip, 6 price labels on the long vertical faces (inside of the C, back); lips, edges and top plain
+size 1024
+param price0 = "1,99"
+q = uv*vec(aspect, 1)
+g = grid(q, 6, 1, at=vec(0.02*aspect, 0.08), size=vec(0.96*aspect, 0.84))
+w = g.inside*step(0.06, g.local.x)*step(g.local.x, 0.94)*step(face, 0.5)*step(10, aspect)*step(aspect, 60)
+p = text(sel(g.i, price0, "2,49", "0,89", "3,15", "1,20", "4,99"), p=q, at=g.center, size=0.5, fit=vec(2, 0.6), weight=0.16)*w
+base = mix(#f2c418, mix(#fbfaf3, #111111, p), w)
+rough = 0.5 - 0.2*w
