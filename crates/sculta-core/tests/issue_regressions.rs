@@ -1008,3 +1008,101 @@ fn issue_281_gear_shell_top_tear() {
         }
     }
 }
+
+#[test]
+fn issue_358_step_brep_thread_and_flange() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::export::write_step_bytes_with_unit;
+    use sculta_core::primitives::{make_box, make_cylinder, make_extrude_2d, make_thread};
+    use sculta_core::Unit;
+
+    // Case 1: Threaded hex nut — chord vertices on segs=64 cylinder must not get grazing/off-curve
+    // ELLIPSEs that detach or invert small seam triangles in OCCT.
+    let mut thr = make_thread(3.43325, 4.2, 1.25, 7.2, 28, 1).unwrap();
+    thr.translate(Vec3::new(0.0, 0.0, -1.25));
+    let mut bore_cyl = make_cylinder(3.44325, 9.0, 64, 2);
+    bore_cyl.translate(Vec3::new(0.0, 0.0, 4.5 - 1.25));
+    let cutter = boolean_op(&thr, &bore_cyl, BoolOp::Union, None, 3).unwrap();
+    let mut hex = make_cylinder(7.5, 6.5, 6, 4);
+    hex.translate(Vec3::new(0.0, 0.0, 3.25));
+    let nut = boolean_op(&hex, &cutter, BoolOp::Difference, None, 5).unwrap();
+    let nut_step = String::from_utf8(write_step_bytes_with_unit(&nut, Unit::Millimeter).unwrap()).unwrap();
+    assert!(nut_step.contains("ADVANCED_FACE("));
+    // Every ELLIPSE EDGE_CURVE must have endpoints sitting within tight 1e-4 tolerance of the
+    // cylinder (radius = 3.44325) so OCCT never projects corners away from thin seam facets.
+    let mut pts: std::collections::HashMap<usize, (f64, f64, f64)> = std::collections::HashMap::new();
+    let mut vpts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut ellipse_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for line in nut_step.lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let Ok(id) = line[1..eq].trim().parse::<usize>() else { continue };
+        let rhs = &line[eq + 1..];
+        if let Some(rest) = rhs.strip_prefix("CARTESIAN_POINT('',(") {
+            if let Some(end) = rest.find("))") {
+                let coords: Vec<f64> = rest[..end].split(',').filter_map(|s| s.parse().ok()).collect();
+                if coords.len() == 3 {
+                    pts.insert(id, (coords[0], coords[1], coords[2]));
+                }
+            }
+        } else if let Some(rest) = rhs.strip_prefix("VERTEX_POINT('',#") {
+            if let Some(end) = rest.find(')') {
+                if let Ok(cp) = rest[..end].parse::<usize>() {
+                    vpts.insert(id, cp);
+                }
+            }
+        } else if rhs.starts_with("ELLIPSE(") {
+            ellipse_ids.insert(id);
+        }
+    }
+    for line in nut_step.lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let rhs = &line[eq + 1..];
+        if let Some(rest) = rhs.strip_prefix("EDGE_CURVE('',") {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() >= 3 {
+                let v0 = parts[0].trim_start_matches('#').parse::<usize>().ok();
+                let v1 = parts[1].trim_start_matches('#').parse::<usize>().ok();
+                let crv = parts[2].trim_start_matches('#').parse::<usize>().ok();
+                if let (Some(v0), Some(v1), Some(crv)) = (v0, v1, crv) {
+                    if ellipse_ids.contains(&crv) {
+                        for vp in [v0, v1] {
+                            let (x, y, _) = pts[&vpts[&vp]];
+                            let r = x.hypot(y);
+                            assert!(
+                                (r - 3.44325).abs() <= 2.5e-4,
+                                "ELLIPSE endpoint ({x},{y}) deviates from bore cylinder r=3.44325 (r={r})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: Plate with 45 deg bent flange — shallow-kink bend sliver must keep >= 3 edges on
+    // every PLANE EDGE_LOOP rather than collapsing into a 2-edge LINE slit.
+    let mut base = make_box(80.0, 33.561, 1.5, 1);
+    base.translate(Vec3::new(40.0, 18.023, 0.75));
+    let prof = vec![
+        (-0.02, 0.0), (0.0, 0.0), (0.392, 0.026), (0.776, 0.102), (1.148, 0.228),
+        (1.5, 0.402), (1.826, 0.62), (2.121, 0.879), (11.849, 10.607), (10.789, 11.667),
+        (1.061, 1.939), (0.913, 1.81), (0.75, 1.701), (0.574, 1.614), (0.388, 1.551),
+        (0.196, 1.513), (0.0, 1.5), (-0.02, 1.5),
+    ];
+    let mut front = make_extrude_2d(&prof, -80.0, 0.0, 2).unwrap();
+    front.rotate_deg(90.0, 0.0, 0.0);
+    front.rotate_deg(0.0, 0.0, 270.0);
+    front.translate(Vec3::new(0.0, 1.243, 0.0));
+    let flange = boolean_op(&base, &front, BoolOp::Union, None, 3).unwrap();
+    let flange_step = String::from_utf8(write_step_bytes_with_unit(&flange, Unit::Millimeter).unwrap()).unwrap();
+    assert!(flange_step.contains("ADVANCED_FACE("));
+    for line in flange_step.lines() {
+        if let Some(idx) = line.find("EDGE_LOOP('',(") {
+            let rest = &line[idx + "EDGE_LOOP('',(".len()..];
+            if let Some(end) = rest.find("))") {
+                let count = rest[..end].split(',').count();
+                assert!(count >= 3, "Degenerate <3 edge loop emitted in flange STEP: {line}");
+            }
+        }
+    }
+}

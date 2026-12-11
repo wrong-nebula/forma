@@ -669,86 +669,158 @@ pub(crate) fn append_analytic_step_solid(
     }
 
     // 7. Trace maximal directed boundary chains for every region, preserving exact manifold loop
-    //    ordering around pinch vertices via the triangle-fan successor rule.
+    //    ordering around pinch vertices via the triangle-fan successor rule. If any multi-vertex
+    //    chain separating two planar regions deviates from a straight chord above planar-precision
+    //    tolerance (e.g. a shallow-angle bend sliver whose kinks fell below the 45 deg threshold),
+    //    promote its max-deviation interior vertex to a B-Rep corner so it never collapses to a
+    //    zero-area 2-edge slit.
+    let plane_chord_tol = 1e-6 * char_len;
+    let is_planar_reg = |ri: usize| -> bool {
+        regions[ri]
+            .surf
+            .is_none_or(|sr| matches!(canon_surfs[sr.id as usize], AnalyticSurface::Plane { .. }))
+    };
     let mut visited_he: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut reg_dir_chains: Vec<Vec<DirChain>> = vec![Vec::new(); regions.len()];
 
-    // 7a. First trace all open chains starting from B-Rep corner vertices.
-    for (&(u0, v0), &(rl, rr)) in &boundary_he {
-        if !is_brep_vert[u0] || visited_he.contains(&(u0, v0)) {
-            continue;
+    for _round in 0..8 {
+        visited_he.clear();
+        for v in &mut reg_dir_chains {
+            v.clear();
         }
-        let mut verts = vec![u0, v0];
-        visited_he.insert((u0, v0));
-        let mut prev = u0;
-        let mut curr = v0;
-        let mut is_closed = false;
-        while !is_brep_vert[curr] {
-            let next = next_boundary_vert(rl, prev, curr)?;
-            let &(nrl, nrr) = boundary_he.get(&(curr, next))?;
-            if nrl != rl || nrr != rr || visited_he.contains(&(curr, next)) {
-                return None;
+
+        // 7a. First trace all open chains starting from B-Rep corner vertices.
+        for (&(u0, v0), &(rl, rr)) in &boundary_he {
+            if !is_brep_vert[u0] || visited_he.contains(&(u0, v0)) {
+                continue;
             }
-            visited_he.insert((curr, next));
-            verts.push(next);
-            prev = curr;
-            curr = next;
+            let mut verts = vec![u0, v0];
+            visited_he.insert((u0, v0));
+            let mut prev = u0;
+            let mut curr = v0;
+            let mut is_closed = false;
+            while !is_brep_vert[curr] {
+                let next = next_boundary_vert(rl, prev, curr)?;
+                let &(nrl, nrr) = boundary_he.get(&(curr, next))?;
+                if nrl != rl || nrr != rr || visited_he.contains(&(curr, next)) {
+                    return None;
+                }
+                visited_he.insert((curr, next));
+                verts.push(next);
+                prev = curr;
+                curr = next;
+                if curr == u0 {
+                    is_closed = true;
+                    break;
+                }
+            }
             if curr == u0 {
                 is_closed = true;
-                break;
             }
+            reg_dir_chains[rl].push(DirChain {
+                verts,
+                is_closed,
+                reg_left: rl,
+                reg_right: rr,
+            });
         }
-        if curr == u0 {
-            is_closed = true;
-        }
-        reg_dir_chains[rl].push(DirChain {
-            verts,
-            is_closed,
-            reg_left: rl,
-            reg_right: rr,
-        });
-    }
 
-    // 7b. Next trace any remaining closed loops with zero B-Rep corner vertices (e.g., full 360°
-    //     cylinder cap circles, through-hole circles, or closed cross-drill SSI loops).
-    for (&(u0, v0), &(rl, rr)) in &boundary_he {
-        if visited_he.contains(&(u0, v0)) {
-            continue;
-        }
-        let mut verts = vec![u0, v0];
-        visited_he.insert((u0, v0));
-        let mut prev = u0;
-        let mut curr = v0;
-        while curr != u0 {
-            let next = next_boundary_vert(rl, prev, curr)?;
-            let &(nrl, nrr) = boundary_he.get(&(curr, next))?;
-            if nrl != rl || nrr != rr || visited_he.contains(&(curr, next)) {
-                return None;
+        // 7b. Next trace any remaining closed loops with zero B-Rep corner vertices (e.g., full 360°
+        //     cylinder cap circles, through-hole circles, or closed cross-drill SSI loops).
+        for (&(u0, v0), &(rl, rr)) in &boundary_he {
+            if visited_he.contains(&(u0, v0)) {
+                continue;
             }
-            visited_he.insert((curr, next));
-            verts.push(next);
-            prev = curr;
-            curr = next;
+            let mut verts = vec![u0, v0];
+            visited_he.insert((u0, v0));
+            let mut prev = u0;
+            let mut curr = v0;
+            while curr != u0 {
+                let next = next_boundary_vert(rl, prev, curr)?;
+                let &(nrl, nrr) = boundary_he.get(&(curr, next))?;
+                if nrl != rl || nrr != rr || visited_he.contains(&(curr, next)) {
+                    return None;
+                }
+                visited_he.insert((curr, next));
+                verts.push(next);
+                prev = curr;
+                curr = next;
+            }
+            // Canonicalize closed loop start to its minimum mesh vertex index so twin loops on
+            // `rl` and `rr` share the exact same single `VERTEX_POINT`!
+            let ring = &verts[..verts.len() - 1];
+            let min_pos = ring
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &vi)| vi)
+                .map(|(i, _)| i)?;
+            let mut rotated = Vec::with_capacity(verts.len());
+            rotated.extend_from_slice(&ring[min_pos..]);
+            rotated.extend_from_slice(&ring[..min_pos]);
+            rotated.push(ring[min_pos]);
+            is_brep_vert[ring[min_pos]] = true;
+            reg_dir_chains[rl].push(DirChain {
+                verts: rotated,
+                is_closed: true,
+                reg_left: rl,
+                reg_right: rr,
+            });
         }
-        // Canonicalize closed loop start to its minimum mesh vertex index so twin loops on
-        // `rl` and `rr` share the exact same single `VERTEX_POINT`!
-        let ring = &verts[..verts.len() - 1];
-        let min_pos = ring
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &vi)| vi)
-            .map(|(i, _)| i)?;
-        let mut rotated = Vec::with_capacity(verts.len());
-        rotated.extend_from_slice(&ring[min_pos..]);
-        rotated.extend_from_slice(&ring[..min_pos]);
-        rotated.push(ring[min_pos]);
-        is_brep_vert[ring[min_pos]] = true;
-        reg_dir_chains[rl].push(DirChain {
-            verts: rotated,
-            is_closed: true,
-            reg_left: rl,
-            reg_right: rr,
-        });
+
+        let mut split_any = false;
+        for chains in &reg_dir_chains {
+            for (ci, ch) in chains.iter().enumerate() {
+                if ch.is_closed
+                    || ch.verts.len() <= 2
+                    || !is_planar_reg(ch.reg_left)
+                    || !is_planar_reg(ch.reg_right)
+                {
+                    continue;
+                }
+                let v0 = ch.verts[0];
+                let v1 = *ch.verts.last()?;
+                // A loop with only 2 chains `(v0->v1)` and `(v1->...->v0)` on a Plane cannot
+                // flatten both chains to straight LINEs without collapsing to zero area.
+                let pairs_into_2_edge_loop = chains.len() == 2
+                    || chains.iter().enumerate().any(|(cj, other)| {
+                        cj != ci
+                            && !other.is_closed
+                            && other.verts[0] == v1
+                            && *other.verts.last().unwrap_or(&usize::MAX) == v0
+                            && (is_planar_reg(ch.reg_left) || is_planar_reg(other.reg_left))
+                    });
+                let min_dev = if pairs_into_2_edge_loop {
+                    1e-12 * char_len
+                } else {
+                    plane_chord_tol
+                };
+                let a = mesh.verts[v0];
+                let b = mesh.verts[v1];
+                let ab = b - a;
+                let ab_len = ab.len();
+                let mut best: Option<(usize, f64)> = None;
+                for &vi in &ch.verts[1..ch.verts.len() - 1] {
+                    let p = mesh.verts[vi];
+                    let dev = if ab_len > 1e-12 {
+                        let dir = ab / ab_len;
+                        let d = p - a;
+                        (d - dir * d.dot(dir)).len()
+                    } else {
+                        (p - a).len()
+                    };
+                    if dev > min_dev && best.is_none_or(|b_cur| dev > b_cur.1) {
+                        best = Some((vi, dev));
+                    }
+                }
+                if let Some((split_vi, _)) = best {
+                    is_brep_vert[split_vi] = true;
+                    split_any = true;
+                }
+            }
+        }
+        if !split_any {
+            break;
+        }
     }
 
     // 8. Deduplicate directed chains into canonical undirected B-Rep edges shared by twin regions.
@@ -1315,6 +1387,20 @@ fn lift_edge_curve(
         return None;
     }
 
+    // When a straight single edge touches an untagged planar facet (whose vertices were kept
+    // unsnapped at Step 9) and either endpoint sits off the analytic quadric beyond tight vertex
+    // tolerance, keep an exact LINE so downstream CAD never detaches or inverts thin seam tris.
+    if has_untagged_side && !is_closed && verts.len() == 2 {
+        let ep_tol = 1e-5 * char_len;
+        if sa.signed_distance(p_start).abs() > ep_tol
+            || sa.signed_distance(p_end).abs() > ep_tol
+            || sb.signed_distance(p_start).abs() > ep_tol
+            || sb.signed_distance(p_end).abs() > ep_tol
+        {
+            return Some(w.line_curve(cp_start, p_start, p_end));
+        }
+    }
+
     // 2. Closed-form analytic intersection (LINE / CIRCLE / ELLIPSE) for Plane∩Quadric,
     //    equal-radius intersecting cylinders, and coaxial quadric pairs.
     if let Some(curve_id) = try_closed_form_curve(w, sa, sb, &poly, is_closed, cp_start, curve_tol) {
@@ -1417,11 +1503,25 @@ fn verify_ellipse_poly(
         if z.abs() > tol {
             return false;
         }
-        let u = d.dot(x_ax);
-        let v = d.dot(y_ax);
-        let q = (u / semi_major).hypot(v / semi_minor);
-        // Approximate Euclidean radial distance to ellipse: |q - 1| * semi_minor
-        ((q - 1.0).abs() * semi_minor) <= tol * 2.0
+        let px = d.dot(x_ax).abs();
+        let py = d.dot(y_ax).abs();
+        let mut t = (py * semi_major).atan2(px * semi_minor);
+        for _ in 0..5 {
+            let (st, ct) = t.sin_cos();
+            let dx = semi_major * ct - px;
+            let dy = semi_minor * st - py;
+            let g = -dx * semi_major * st + dy * semi_minor * ct;
+            let h = (semi_major * st).powi(2) + (semi_minor * ct).powi(2)
+                - dx * semi_major * ct
+                - dy * semi_minor * st;
+            if h.abs() < 1e-18 {
+                break;
+            }
+            t = (t - g / h).clamp(0.0, std::f64::consts::FRAC_PI_2);
+        }
+        let (st, ct) = t.sin_cos();
+        let dist_2d = (semi_major * ct - px).hypot(semi_minor * st - py);
+        z.hypot(dist_2d) <= tol
     })
 }
 
