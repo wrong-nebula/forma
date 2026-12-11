@@ -291,6 +291,39 @@ section(flange, 0.0)
   const helpText = execFileSync(process.execPath, [cli, "--help"], { encoding: "utf-8" });
   assert.ok(helpText.includes("KEY OPTIONS:") && helpText.includes("--scene"), "CLI --help explains --scene");
 
+  assert.equal(execFileSync(process.execPath, [cli, "help"], { encoding: "utf-8" }), helpText);
+  assert.equal(execFileSync(process.execPath, [cli, "help", "help"], { encoding: "utf-8" }), helpText);
+  for (const [args, command, expected] of [
+    [["eval", "--help"], "eval", "--strict"],
+    [["lint", "-h"], "lint", "--raw-box"],
+    [["render", "--help"], "render", "--view"],
+    [["draw", "missing.sculta", "--help"], "draw", "--out"],
+    [["spec", "--help"], "spec", "--gbnf"],
+    [["mcp", "--help"], "mcp", "--root"],
+    [["version", "--help"], "version", "-V"],
+    [["help", "eval"], "eval", "--strict"],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf-8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.ok(result.stdout.startsWith(`USAGE:\n  sculta ${command} `), result.stdout);
+    assert.ok(result.stdout.includes(expected), result.stdout);
+    assert.doesNotMatch(
+      result.stdout,
+      /--no-fs|--allow-import-dir|--fs-root|--profile|--contact-tolerance|--report-disjoint|--camera/
+    );
+  }
+  for (const [args, expected] of [
+    [["help", "bogus"], ["unknown subcommand 'bogus'", "sculta --help"]],
+    [["docs"], ["sculta spec", "sculta --help"]],
+    [["help", "docs"], ["sculta spec", "sculta --help"]],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf-8" });
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, "");
+    for (const text of expected) assert.ok(result.stderr.includes(text), result.stderr);
+  }
+
   // Unknown CLI flags exit with status 2 (usage error)
   let badFlagCode = 0;
   try {

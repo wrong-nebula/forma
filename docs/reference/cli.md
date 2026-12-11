@@ -13,10 +13,14 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
+| `inspect` | Yes | No | Inspect invariants and features of a mesh file. |
 | `spec` | Yes | Yes | Print the compiled `Sculta-Pipe` or `Sculta-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
 | `mcp` | Separate binary (`sculta-mcp`) | Yes (`sculta mcp` / `sculta-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
 | `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`sculta 0.4.6`). |
 | `help` / `--help` / `-h` | Yes | Yes | Print usage summary. |
+
+Run `sculta help <subcommand>` or `sculta <subcommand> --help` (also `-h`) for focused usage.
+Run `sculta spec` for the language reference.
 
 ## `eval` options
 

@@ -1,12 +1,4 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
-//!
-//! Usage:
-//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
-//!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
-//!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
-//!   sculta spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
-//!   sculta version | --version | -V
 
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
@@ -33,20 +25,37 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
+
+fn command_usage(cmd: &str) -> Option<String> {
+    let options = match cmd {
+        "eval" | "lint" => format!(
+            "{SCRIPT_OPTIONS} [--out|-o MESH] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
+        ),
+        "render" => format!(
+            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+        ),
+        "draw" => format!(
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+        ),
+        "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
+        "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "version" => return Some("sculta version | sculta --version | sculta -V".into()),
+        _ => return None,
+    };
+    Some(format!("sculta {cmd} {options}"))
+}
+
 fn print_help() {
+    let usage = ["eval", "lint", "render", "draw", "inspect", "spec", "version"]
+        .iter()
+        .filter_map(|cmd| command_usage(cmd))
+        .collect::<Vec<_>>()
+        .join("\n  ");
     write_stdout_line(&format!(
-        "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
-         \n\
-         USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
-           sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
-           sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
-           sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
-           sculta version | --version | -V\n\
-           sculta --help\n\
-         \n\
+        "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n\
+         USAGE:\n  {usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
@@ -78,14 +87,41 @@ fn print_help() {
     ));
 }
 
+fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+fn unknown_command(cmd: &str) -> ! {
+    if cmd == "docs" {
+        eprintln!("ERR: unknown subcommand 'docs'. Run `sculta spec` for the language reference or `sculta --help` for usage.");
+    } else {
+        eprintln!("ERR: unknown subcommand '{cmd}'. Run `sculta --help`.");
+    }
+    process::exit(2);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_help();
+        return;
+    };
+    if is_help(cmd)
+        || (cmd == "help" && args.get(1).is_none_or(|arg| is_help(arg) || arg == "help"))
+    {
         print_help();
         return;
     }
+    if cmd == "help"
+        || (!matches!(cmd, "--version" | "-V") && args[1..].iter().any(|arg| is_help(arg)))
+    {
+        let topic = if cmd == "help" { &args[1] } else { cmd };
+        let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
+        write_stdout_line(&format!("USAGE:\n  {usage}\n\n  -h, --help  Print this help"));
+        return;
+    }
 
-    match args[0].as_str() {
+    match cmd {
         "version" | "--version" | "-V" => {
             write_stdout_line(&format!("sculta {VERSION}"));
             return;
@@ -250,10 +286,7 @@ fn main() {
             return;
         }
         "eval" | "lint" | "render" | "draw" => {}
-        other => {
-            eprintln!("ERR: unknown subcommand '{other}'. Run `sculta --help`.");
-            process::exit(2);
-        }
+        other => unknown_command(other),
     }
 
     let is_lint_cmd = args[0] == "lint";
