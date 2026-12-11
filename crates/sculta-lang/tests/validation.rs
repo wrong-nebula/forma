@@ -21,6 +21,22 @@ fn compact_err(src: &str) -> String {
 }
 
 #[test]
+fn pipe_reports_physical_lines_after_multiline_strings() {
+    assert_eq!(
+        pipe_err("label = \"first\nsecond\nthird\"\nvalue = 1 % 0"),
+        "line 4: arithmetic: '%' by zero"
+    );
+    assert_eq!(
+        pipe_err("label = 'first\r\nsecond'\r\n@"),
+        "line 3: unexpected character '@'"
+    );
+    assert_eq!(
+        pipe_err("label = 'first\nsecond'\nother = \"missing\nclose"),
+        "line 3: unterminated string literal"
+    );
+}
+
+#[test]
 fn pipe_rejects_extra_positional_arguments() {
     for src in [
         "p = box(1,1,1,1,1)",
