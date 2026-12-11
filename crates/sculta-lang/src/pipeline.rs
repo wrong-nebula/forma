@@ -7,6 +7,7 @@
 //!   call  := ID '(' [arg (',' arg)*] ')'
 //!   arg   := [ID '='] expr
 
+use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::selector::{EdgeSelector, FaceSelector};
@@ -40,6 +41,7 @@ enum Tok {
     Star,
     Percent,
     Slash,
+    SlashSlash,
     Newline,
     Eof,
 }
@@ -62,6 +64,7 @@ impl Tok {
             Tok::Star => "'*'".into(),
             Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
+            Tok::SlashSlash => "'//'".into(),
             Tok::Newline => "end of line".into(),
             Tok::Eof => "end of input".into(),
         }
@@ -165,12 +168,34 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '/' => {
-                out.push((Tok::Slash, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    if depth == 0 && matches!(out.last(), None | Some((Tok::Newline, _))) {
+                        return Err(pipe_expr::line_comment_error(line));
+                    }
+                    out.push((Tok::SlashSlash, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Slash, line));
+                    i += 1;
+                }
             }
             '%' => {
                 out.push((Tok::Percent, line));
                 i += 1;
+            }
+            ':' if depth == 0 => {
+                let start = out
+                    .iter()
+                    .rposition(|(t, _)| matches!(t, Tok::Newline))
+                    .map_or(0, |p| p + 1);
+                if matches!(
+                    out.get(start..start + 3),
+                    Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
+                        if f == "for" && inkw == "in"
+                ) {
+                    return Err(pipe_expr::statement_for_error(line));
+                }
+                return Err(format!("line {line}: unexpected character ':'"));
             }
             ';' => {
                 out.push((Tok::Newline, line));
@@ -233,7 +258,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
 }
 
 #[derive(Debug, Clone)]
-enum Val {
+pub(crate) enum Val {
     Num(f64),
     Bool(bool),
     Str(String),
@@ -244,7 +269,7 @@ enum Val {
 }
 
 impl Val {
-    fn as_num(&self, ctx: &str) -> Result<f64, String> {
+    pub(crate) fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
             _ => Err(format!("{ctx}: expected number")),
@@ -371,17 +396,6 @@ fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
     }
 }
 
-/// Whole signed integer helper for `range(start, stop, step)` bounds.
-fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 1.0e9 {
-        Ok(v as i64)
-    } else {
-        Err(format!(
-            "{ctx}: range bounds/step must be finite whole integers (got {v})"
-        ))
-    }
-}
-
 /// Orients a z-axis primitive (cyl/cone/pipe) along `axis=` x, y or z in any case (default z).
 /// Any other value is an error, never a silent z.
 fn orient_along_axis(m: &mut PolyMesh, axis: Option<&Val>, ctx: &str) -> Result<(), String> {
@@ -407,7 +421,7 @@ fn orient_along_axis(m: &mut PolyMesh, axis: Option<&Val>, ctx: &str) -> Result<
     Ok(())
 }
 
-fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
+pub(crate) fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     if v.is_finite() {
         Ok(v)
     } else {
@@ -436,32 +450,9 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
 }
 
-/// A result of `-0.0` becomes `0.0`, so it never prints or exports as `-0`.
-fn no_negative_zero(v: f64) -> f64 {
-    if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
-}
-
 /// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
 fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
-    Ok(Val::Num(no_negative_zero(check_finite(v, ctx)?)))
-}
-
-/// `a % b` as in Python: the remainder takes the sign of `b`, so `-1 % 3` is 2. `None` when `b` is 0.
-fn floored_rem(a: f64, b: f64) -> Option<f64> {
-    if b == 0.0 {
-        return None;
-    }
-    let r = a % b;
-    let r = if r != 0.0 && (r < 0.0) != (b < 0.0) {
-        r + b
-    } else {
-        r
-    };
-    Some(no_negative_zero(r))
+    Ok(Val::Num(pipe_expr::no_negative_zero(check_finite(v, ctx)?)))
 }
 
 /// SplitMix64 finaliser: every input bit affects every output bit.
@@ -488,7 +479,10 @@ fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
 /// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
 /// so the same arguments give the same number on every run and platform, whatever the call order.
 fn seeded_rand(i: f64, seed: f64) -> f64 {
-    let h = mix64(no_negative_zero(i).to_bits() ^ mix64(no_negative_zero(seed).to_bits()));
+    let h = mix64(
+        pipe_expr::no_negative_zero(i).to_bits()
+            ^ mix64(pipe_expr::no_negative_zero(seed).to_bits()),
+    );
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
@@ -1130,6 +1124,13 @@ impl<'a> Parser<'a> {
         {
             return self.parse_def_stmt();
         }
+        if matches!(
+            self.toks.get(self.pos..self.pos + 3),
+            Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
+                if f == "for" && inkw == "in"
+        ) {
+            return Err(pipe_expr::statement_for_error(stmt_line));
+        }
         // Check `ID = expr`
         if let Tok::Ident(name) = self.peek().clone() {
             if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
@@ -1427,7 +1428,18 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
+                let was_list = matches!(cur, Val::List(_));
                 let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
+                if was_list
+                    && pos_args.is_empty()
+                    && kw_args.is_empty()
+                    && matches!(op_name.as_str(), "add" | "union")
+                {
+                    first_pipe = false;
+                    pipe_certs = None;
+                    cur = Val::Mesh(base);
+                    continue;
+                }
                 let in_certs = if first_pipe {
                     head_ident
                         .as_deref()
@@ -1463,17 +1475,30 @@ impl<'a> Parser<'a> {
             let op = self.bump();
             let rhs = self.parse_mul()?;
             let ctx = format!("line {line}: arithmetic");
-            let a = lhs.as_num(&ctx)?;
-            let b = rhs.as_num(&ctx)?;
-            let r = if op == Tok::Plus { a + b } else { a - b };
-            lhs = Val::Num(check_finite(r, &ctx)?);
+            lhs = match (op, lhs, rhs) {
+                (Tok::Plus, Val::List(xs), Val::List(ys)) => {
+                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                }
+                (Tok::Plus, Val::List(_), _) | (Tok::Plus, _, Val::List(_)) => {
+                    return Err(format!("{ctx}: '+' requires two numbers or two lists"));
+                }
+                (op, l, r) => {
+                    let a = l.as_num(&ctx)?;
+                    let b = r.as_num(&ctx)?;
+                    let v = if op == Tok::Plus { a + b } else { a - b };
+                    Val::Num(check_finite(v, &ctx)?)
+                }
+            };
         }
         Ok(lhs)
     }
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
+        while matches!(
+            self.peek(),
+            Tok::Star | Tok::Slash | Tok::SlashSlash | Tok::Percent
+        ) {
             let line = self.line();
             let op = self.bump();
             let rhs = self.parse_unary()?;
@@ -1483,7 +1508,10 @@ impl<'a> Parser<'a> {
             let r = match op {
                 Tok::Star => a * b,
                 Tok::Slash => a / b,
-                _ => floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+                Tok::SlashSlash => {
+                    pipe_expr::floored_div(a, b).ok_or_else(|| format!("{ctx}: '//' by zero"))?
+                }
+                _ => pipe_expr::floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
             };
             lhs = Val::Num(check_finite(r, &ctx)?);
         }
@@ -1674,71 +1702,33 @@ impl<'a> Parser<'a> {
                 ))
             }
         }
-        match self.bump() {
-            Tok::Ident(ref s) if s == "range" => {}
-            other => {
-                return Err(format!(
-                    "{ctx}: expected 'range(...)' after 'in', got {}",
-                    other.describe()
-                ))
-            }
-        }
-        let (r_pos, r_kw) = self.parse_call_args()?;
-        if !r_kw.is_empty() {
-            return Err(format!("{ctx}: range() accepts positional arguments only"));
-        }
-        let (start, stop, step) = match r_pos.len() {
-            1 => (0i64, whole_int(r_pos[0].as_num(&ctx)?, &ctx)?, 1i64),
-            2 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                1i64,
-            ),
-            3 => (
-                whole_int(r_pos[0].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[1].as_num(&ctx)?, &ctx)?,
-                whole_int(r_pos[2].as_num(&ctx)?, &ctx)?,
-            ),
-            n => return Err(format!("{ctx}: range() takes 1 to 3 arguments, got {n}")),
-        };
-        if step == 0 {
-            return Err(format!("{ctx}: range() step must not be 0"));
-        }
-        self.expect(&Tok::RBracket)?;
-        let after_bracket = self.pos;
-
-        let count_i64: i64 = if step > 0 {
-            if stop <= start {
-                0
-            } else {
-                (stop - start + step - 1) / step
-            }
-        } else if stop >= start {
-            0
+        let items = if matches!(self.peek(), Tok::Ident(s) if s == "range")
+            && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::LParen))
+        {
+            self.bump(); // "range"
+            let (r_pos, r_kw) = self.parse_call_args()?;
+            self.expect(&Tok::RBracket)?;
+            pipe_expr::expand_range(r_pos, r_kw, MAX_COMP_ITERS, &ctx)?
         } else {
-            (start - stop + (-step) - 1) / (-step)
+            let iter_val = self.parse_pipe()?;
+            self.expect(&Tok::RBracket)?;
+            pipe_expr::expect_comp_list(iter_val, MAX_COMP_ITERS, &ctx)?
         };
-        if count_i64 as usize > MAX_COMP_ITERS {
-            return Err(format!(
-                "{ctx}: range count ({count_i64}) exceeds limit ({MAX_COMP_ITERS})"
-            ));
-        }
-        let count = count_i64 as usize;
+        let after_bracket = self.pos;
 
         let prev_var = self.vars.get(&var_name).cloned();
         let eval_res: Result<Vec<Val>, String> = (|| {
-            let mut out = Vec::with_capacity(count);
-            for idx in 0..count {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
                 self.comp_steps += 1;
                 if self.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
                         "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
                     ));
                 }
-                let cur_val = start + (idx as i64) * step;
-                self.vars.insert(var_name.clone(), Val::Num(cur_val as f64));
+                self.vars.insert(var_name.clone(), item);
                 self.pos = body_start;
-                let item = self.parse_pipe()?;
+                let item_val = self.parse_pipe()?;
                 if self.pos != for_pos {
                     return Err(format!(
                         "line {}: unexpected {} before 'for' in list comprehension",
@@ -1746,7 +1736,7 @@ impl<'a> Parser<'a> {
                         self.peek().describe()
                     ));
                 }
-                out.push(item);
+                out.push(item_val);
             }
             Ok(out)
         })();
