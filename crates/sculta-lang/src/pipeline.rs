@@ -178,17 +178,21 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             '"' | '\'' => {
                 let q = c;
+                let start_line = line;
                 i += 1;
                 let mut s = String::new();
                 while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
                     s.push(chars[i]);
                     i += 1;
                 }
                 if i >= chars.len() {
-                    return Err(format!("line {line}: unterminated string literal"));
+                    return Err(format!("line {start_line}: unterminated string literal"));
                 }
                 i += 1;
-                out.push((Tok::Str(s), line));
+                out.push((Tok::Str(s), start_line));
             }
             c if c.is_ascii_digit()
                 || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) =>
