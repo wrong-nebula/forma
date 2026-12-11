@@ -635,6 +635,26 @@ section(flange, 0.0)
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
   }
+  const badJournalPath = join(tmp, "journal-directory");
+  mkdirSync(badJournalPath);
+  const journalFailure = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--log", badJournalPath], {
+    encoding: "utf-8",
+    input: [
+      ["eval", { code: "part = box(1,1,1)" }],
+      ["inspect", {}],
+    ].map(([name, args], index) => JSON.stringify({
+      jsonrpc: "2.0", id: index + 1, method: "tools/call", params: { name, arguments: args },
+    })).join("\n") + "\n",
+  });
+  assert.equal(journalFailure.status, 0, journalFailure.stderr);
+  const journalFailureResponses = journalFailure.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(journalFailureResponses.length, 2);
+  assert.ok(journalFailureResponses.every((reply) => !reply.result.isError));
+  const journalWarnings = journalFailure.stderr.trim().split("\n");
+  assert.equal(journalWarnings.length, 1);
+  assert.match(journalWarnings[0], /could not write the MCP journal/);
+  assert.ok(journalWarnings[0].includes(badJournalPath));
+
   // Issue #144, #168, #171: tagless rollback, stale render preserved on PNG write error, clamped preview size text
   const mcpRegDir = join(tmp, "mcp-regressions");
   mkdirSync(mcpRegDir, { recursive: true });

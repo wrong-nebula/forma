@@ -483,8 +483,9 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
       text,
     };
     await appendFile(logPath, JSON.stringify(entry) + "\n", "utf-8");
-  } catch {
-    // Non-fatal journal write failure
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err : new Error(String(err));
   }
 }
 
@@ -495,6 +496,7 @@ async function runServer() {
   const tools = buildToolsSchema(specPipe);
   let session = engine.createSession();
   let recSeq = 0;
+  let journalWarningShown = false;
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -544,7 +546,7 @@ async function runServer() {
         session = engine.createSession();
       }
       if (logPath) {
-        await appendJournal(
+        const error = await appendJournal(
           logPath,
           recSeq,
           name,
@@ -555,6 +557,10 @@ async function runServer() {
           pngs,
           performance.now() - t0
         );
+        if (error && !journalWarningShown) {
+          journalWarningShown = true;
+          process.stderr.write(`WARN: Sculta could not write the MCP journal '${logPath}': ${error.message}\n`);
+        }
       }
       const content = [{ type: "text", text }];
       if (!isError && Array.isArray(pngs)) {
