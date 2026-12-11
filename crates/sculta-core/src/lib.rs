@@ -30,6 +30,7 @@ pub mod ops;
 pub mod primitives;
 pub mod remesh;
 pub mod render;
+pub mod rig;
 pub mod scene;
 pub mod selector;
 pub(crate) mod simd;
@@ -44,7 +45,15 @@ pub use export_opts::{ExportSettings, GlbOptions};
 pub use features::{CylindricalFeature, MeshFeatures, PlanarRegion, WallThicknessReport};
 pub use invariants::{LintFinding, LintOptions, LintProfile, LintReport, LintSeverity, MeshInvariants};
 pub use mesh::{DecalAnchor, Face, LineageId, Material, Pivot, PolyMesh, Tag, TangentMode};
+pub use rig::{
+    audit_rig, build_posed_diagnostic_mesh, render_rig_pose_png, render_rig_pose_png_bytes,
+    ClipAuditReport, PairSweepSummary, RigAuditOptions, RigAuditReport, RigRenderOptions,
+    RiggedAsset, RigidRegionReport, SkinningAudit, WeightOutlier,
+};
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
-pub use spatial::{ClearanceReport, ContactKind, PartContact, SectionReport};
+pub use spatial::{
+    classify_contact, classify_contact_detailed, ClearanceReport, ContactKind, IntersectionDetail,
+    PartContact, SectionReport,
+};
 pub use units::Unit;

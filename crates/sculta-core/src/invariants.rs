@@ -706,7 +706,16 @@ impl LintReport {
                 .contacts
                 .iter()
                 .map(|c| {
-                    if c.min_distance > 0.0 {
+                    if let Some(ref d) = c.detail {
+                        format!(
+                            "{}<->{}={}(depth={:.4},pairs={})",
+                            c.a,
+                            c.b,
+                            c.kind.as_str(),
+                            d.penetration_depth,
+                            d.colliding_tri_pairs
+                        )
+                    } else if c.min_distance > 0.0 {
                         format!("{}<->{}={}({:.4})", c.a, c.b, c.kind.as_str(), c.min_distance)
                     } else {
                         format!("{}<->{}={}", c.a, c.b, c.kind.as_str())

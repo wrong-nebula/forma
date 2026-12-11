@@ -2135,7 +2135,7 @@ impl Scene {
     /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
     pub fn lint(&self, opts: crate::invariants::LintOptions) -> crate::invariants::LintReport {
         use crate::invariants::{lint_part_invariants, LintFinding, LintReport, LintSeverity};
-        use crate::spatial::{classify_contact, ContactKind, PartContact};
+        use crate::spatial::{classify_contact_detailed, ContactKind, PartContact};
 
         let mut findings: Vec<LintFinding> = Vec::new();
         let active_parts: Vec<(&String, &Arc<CachedPart>)> = self
@@ -2293,7 +2293,7 @@ impl Scene {
         for (ia, ib) in candidate_pairs {
             let a = &entries[ia];
             let b = &entries[ib];
-            let (kind, dist) = classify_contact(
+            let (kind, dist, detail) = classify_contact_detailed(
                 a.mesh(),
                 b.mesh(),
                 opts.grazing_ratio,
@@ -2305,15 +2305,30 @@ impl Scene {
                     b: b.name.into(),
                     kind,
                     min_distance: dist,
+                    detail: detail.clone(),
                 });
             }
             match kind {
-                ContactKind::Intersecting => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
-                    code: "PART_INTERSECTION".into(),
-                    part: format!("{}<->{}", a.name, b.name),
-                    message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                }),
+                ContactKind::Intersecting => {
+                    let msg = if let Some(ref d) = detail {
+                        format!(
+                            "parts volumetrically interpenetrate (depth={:.4}, pairs={}, centroid=[{:.3},{:.3},{:.3}]; add clearance or boolean-union)",
+                            d.penetration_depth,
+                            d.colliding_tri_pairs,
+                            d.contact_centroid[0],
+                            d.contact_centroid[1],
+                            d.contact_centroid[2],
+                        )
+                    } else {
+                        "parts volumetrically interpenetrate (add clearance or boolean-union)".into()
+                    };
+                    findings.push(LintFinding {
+                        severity: LintSeverity::Warn,
+                        code: "PART_INTERSECTION".into(),
+                        part: format!("{}<->{}", a.name, b.name),
+                        message: msg,
+                    });
+                }
                 ContactKind::NearGap => findings.push(LintFinding {
                     severity: LintSeverity::Warn,
                     code: "GRAZING_GAP".into(),
