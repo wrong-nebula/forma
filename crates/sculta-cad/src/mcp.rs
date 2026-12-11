@@ -13,10 +13,14 @@ use crate::fits::{compute_iso_fit, list_metric_fasteners, lookup_metric_fastener
 use crate::params::{diff_params, eval_with_params_with_roots, extract_params};
 use crate::spatial::{probe_mesh_surface, probe_scene_surface, verify_anchors, NamedAnchor};
 use crate::step_import::{import_step_bytes, inspect_step_bytes};
-use crate::{export_scene_to_path, load_cad_path_or_inline_with_roots, LoadedCadInput};
+use crate::{
+    export_scene_to_path, load_cad_path_or_inline_with_roots, looks_like_cad_path, LoadedCadInput,
+};
+use sculta_core::fs_roots::{read_bounded_frame, BoundedFrame, MAX_MCP_FRAME_BYTES};
+use sculta_core::import::{read_file_bounded, MAX_IMPORT_BYTES};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn tools_list_json() -> Value {
@@ -133,8 +137,28 @@ pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    loop {
+        let frame = {
+            let mut reader = stdin.lock();
+            read_bounded_frame(&mut reader, MAX_MCP_FRAME_BYTES)?
+        };
+        let line = match frame {
+            BoundedFrame::Eof => break,
+            BoundedFrame::TooLong => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request exceeds {MAX_MCP_FRAME_BYTES}-byte frame limit")
+                    }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+            BoundedFrame::Line(line) => line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -253,7 +277,8 @@ fn load_step_bytes_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<V
         return Ok(trimmed.as_bytes().to_vec());
     }
     check_root(roots, trimmed, "input path")?;
-    std::fs::read(Path::new(trimmed)).map_err(|e| format!("failed to read '{trimmed}': {e}"))
+    read_file_bounded(Path::new(trimmed), MAX_IMPORT_BYTES)
+        .map_err(|e| format!("failed to read '{trimmed}': {e}"))
 }
 
 fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
@@ -261,10 +286,19 @@ fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<
     let trimmed = input.trim();
     if !trimmed.contains('\n') {
         let p = Path::new(trimmed);
-        if p.exists() && p.is_file() {
+        let should_read_file = if roots.is_empty() {
+            p.exists() && p.is_file()
+        } else if looks_like_cad_path(trimmed) {
             check_root(roots, trimmed, "input path")?;
-            return std::fs::read_to_string(p)
-                .map_err(|e| format!("failed to read '{trimmed}': {e}"));
+            true
+        } else {
+            check_root(roots, trimmed, "input path").is_ok() && p.exists() && p.is_file()
+        };
+        if should_read_file {
+            let bytes = read_file_bounded(p, MAX_IMPORT_BYTES)
+                .map_err(|e| format!("failed to read '{trimmed}': {e}"))?;
+            return String::from_utf8(bytes)
+                .map_err(|e| format!("failed to read '{trimmed}': invalid UTF-8: {e}"));
         }
     }
     Ok(input.to_string())

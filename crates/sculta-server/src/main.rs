@@ -513,7 +513,18 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
             return;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" && headers.contains_key(&key) {
+                HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    json!({ "error": "duplicate Content-Length header" }),
+                )
+                .write_to(&mut stream);
+                return;
+            }
+            headers.insert(key, val);
         }
         if headers.len() > 64 {
             HttpResponse::json(431, "Request Header Fields Too Large", json!({ "error": "too many headers" })).write_to(&mut stream);
@@ -523,9 +534,9 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
 
     if headers
         .get("transfer-encoding")
-        .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"))
+        .is_some_and(|te| !te.trim().is_empty())
     {
-        HttpResponse::json(501, "Not Implemented", json!({ "error": "chunked transfer-encoding not supported; send Content-Length" })).write_to(&mut stream);
+        HttpResponse::json(501, "Not Implemented", json!({ "error": "transfer-encoding not supported; send Content-Length" })).write_to(&mut stream);
         return;
     }
 
@@ -552,22 +563,25 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     {
         return;
     }
-    let mut body = vec![0u8; content_len];
+    // Grow incrementally so an unfulfilled Content-Length: 16MB header cannot pre-allocate 16 MB.
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     if content_len > 0 {
-        let mut read_total = 0usize;
-        while read_total < content_len {
+        let mut chunk = [0u8; 16 * 1024];
+        while body.len() < content_len {
             if !apply_remaining_deadline(&mut reader, deadline) {
                 HttpResponse::json(408, "Request Timeout", json!({ "error": "request body read timeout" }))
                     .write_to(&mut stream);
                 return;
             }
-            match reader.read(&mut body[read_total..]) {
+            let remaining = content_len - body.len();
+            let to_read = remaining.min(chunk.len());
+            match reader.read(&mut chunk[..to_read]) {
                 Ok(0) => {
                     HttpResponse::json(400, "Bad Request", json!({ "error": "incomplete request body" }))
                         .write_to(&mut stream);
                     return;
                 }
-                Ok(n) => read_total += n,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::TimedOut
@@ -810,5 +824,55 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp2}");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn handle_connection_rejects_duplicate_content_length_and_transfer_encoding() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, 2);
+            }
+        });
+
+        // 1. Duplicate Content-Length -> 400 Bad Request
+        let mut c1 = TcpStream::connect(addr).expect("connect c1");
+        c1.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        c1.write_all(
+            b"POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .expect("write c1");
+        let mut resp1 = String::new();
+        c1.read_to_string(&mut resp1).expect("read c1");
+        assert!(resp1.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp1}");
+        assert!(resp1.contains("duplicate Content-Length"), "got: {resp1}");
+
+        // 2. Non-chunked Transfer-Encoding -> 501 Not Implemented
+        let mut c2 = TcpStream::connect(addr).expect("connect c2");
+        c2.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        c2.write_all(
+            b"POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .expect("write c2");
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).expect("read c2");
+        assert!(resp2.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "got: {resp2}");
+
+        // 3. Large Content-Length truncated early -> 400 Bad Request (no 16 MB pre-alloc)
+        let mut c3 = TcpStream::connect(addr).expect("connect c3");
+        c3.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        c3.write_all(
+            b"POST /v1/eval HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777216\r\n\r\npartial",
+        )
+        .expect("write c3");
+        let _ = c3.shutdown(std::net::Shutdown::Write);
+        let mut resp3 = String::new();
+        c3.read_to_string(&mut resp3).expect("read c3");
+        assert!(resp3.starts_with("HTTP/1.1 400 Bad Request\r\n"), "got: {resp3}");
+
+        srv.join().expect("server thread");
     }
 }

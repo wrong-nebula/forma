@@ -11,6 +11,7 @@ use crate::units::{UnitMode, UnitScale};
 use crate::{
     load_input_or_inline_with_roots, parse_tech, LoadedInput, PrintError, DEFAULT_PRINTER_ID,
 };
+use sculta_core::fs_roots::{read_bounded_frame, BoundedFrame, MAX_MCP_FRAME_BYTES};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -557,11 +558,28 @@ pub fn run_mcp_stdio_with_roots(roots: &[PathBuf]) -> crate::Result<()> {
     let stdout = io::stdout();
 
     loop {
-        let mut line = String::new();
-        let n = stdin.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+        let frame = {
+            let mut reader = stdin.lock();
+            read_bounded_frame(&mut reader, MAX_MCP_FRAME_BYTES)?
+        };
+        let line = match frame {
+            BoundedFrame::Eof => break,
+            BoundedFrame::TooLong => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!("request exceeds {MAX_MCP_FRAME_BYTES}-byte frame limit")
+                    }
+                });
+                let mut out = io::BufWriter::new(stdout.lock());
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+            BoundedFrame::Line(line) => line,
+        };
         if let Some(resp) = handle_jsonrpc_request_with_roots(&line, roots) {
             let mut out = io::BufWriter::new(stdout.lock());
             writeln!(out, "{resp}")?;

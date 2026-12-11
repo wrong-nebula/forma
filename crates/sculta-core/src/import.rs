@@ -8,8 +8,23 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
+
+/// Read a file from disk without ever buffering more than `max_bytes + 1` bytes.
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds max size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bytes)
+}
 
 fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
@@ -957,10 +972,7 @@ fn drop_unused_default_slot(out: &mut PolyMesh) {
 }
 
 pub fn read_glb_parts_file(path: &Path, yup: Option<bool>) -> Result<Vec<(String, PolyMesh)>, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     read_glb_parts(&bytes, yup)
 }
@@ -1037,11 +1049,33 @@ pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh,
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     import_mesh_bytes_with_opts(&bytes, ext, yup)
 }
 
 /// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
 pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
     import_mesh_with_opts(path, None)
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+
+    #[test]
+    fn read_file_bounded_rejects_oversized_file() {
+        let path = std::env::temp_dir().join(format!(
+            "sculta_bounded_read_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'x'; 64]).expect("write temp file");
+        assert_eq!(
+            read_file_bounded(&path, 64).expect("exact limit fits").len(),
+            64
+        );
+        let err = read_file_bounded(&path, 32).expect_err("oversized must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
 }

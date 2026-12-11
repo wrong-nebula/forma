@@ -2647,6 +2647,53 @@ pub fn export_mesh_bytes_with_unit(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn create_unique_temp_glb(glb_bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp_dir = std::env::temp_dir();
+
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(seq);
+        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            hasher.write_u128(dur.as_nanos());
+        }
+        let nonce = hasher.finish();
+        let candidate = tmp_dir.join(format!(
+            "sculta_blend_bridge_{}_{}_{nonce:016x}.glb",
+            std::process::id(),
+            seq
+        ));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(glb_bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("write temp glb {}: {e}", candidate.display()));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp glb {}: {e}", candidate.display())),
+        }
+    }
+    Err("failed to create unique temporary .glb file for Blender bridge".into())
+}
+
 /// Convert glTF 2.0 binary (`.glb`) bytes into a native Blender `.blend` file via Blender CLI.
 ///
 /// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, and on macOS falls back to
@@ -2654,9 +2701,6 @@ pub fn export_mesh_bytes_with_unit(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let abs_out = if out.is_absolute() {
         out.to_path_buf()
@@ -2672,14 +2716,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
         }
     }
 
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_glb = std::env::temp_dir().join(format!(
-        "sculta_blend_bridge_{}_{}.glb",
-        std::process::id(),
-        seq
-    ));
-    std::fs::write(&tmp_glb, glb_bytes)
-        .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
+    let tmp_glb = create_unique_temp_glb(glb_bytes)?;
 
     let py = format!(
         "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \

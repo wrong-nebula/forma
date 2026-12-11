@@ -384,6 +384,8 @@ fn mcp_root_limits_reads_writes_and_load() {
             json!({ "input": p(&outside, "part.step") }),
         ),
         call("cad_cnc_check", json!({ "input": p(&outside, "tet.obj") })),
+        call("cad_cnc_check", json!({ "input": p(&outside, "does_not_exist.obj") })),
+        call("cad_params", json!({ "input": p(&outside, "does_not_exist.sculta") })),
         call(
             "cad_probe",
             json!({ "input": format!("p = load(\"{}\")", p(&outside, "tet.obj")), "point": [1, 1, 0] }),

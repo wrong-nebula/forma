@@ -5,7 +5,67 @@
 //! resolved through symlinks (including dangling links) and `..` before it is compared, so
 //! neither existing nor newly-created files can escape a root.
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum JSON-RPC stdio frame size shared across MCP servers (matches `sculta-server`'s cap).
+pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Result of reading one newline-delimited MCP JSON-RPC frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedFrame {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-delimited JSON-RPC frame bounded by `max_bytes`.
+/// Oversized frames are drained up to their trailing newline without buffering them in memory so
+/// the caller can emit a JSON-RPC error and keep the session alive.
+pub fn read_bounded_frame<R: io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<BoundedFrame> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            break;
+        }
+        let nl = avail.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(avail.len(), |p| p + 1);
+        if !too_long {
+            if raw.len() + take > max_bytes {
+                too_long = true;
+                raw = Vec::new();
+            } else {
+                raw.extend_from_slice(&avail[..take]);
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            return frame_from_bytes(raw, too_long);
+        }
+    }
+    frame_from_bytes(raw, too_long)
+}
+
+fn frame_from_bytes(raw: Vec<u8>, too_long: bool) -> io::Result<BoundedFrame> {
+    if too_long {
+        return Ok(BoundedFrame::TooLong);
+    }
+    if raw.is_empty() {
+        return Ok(BoundedFrame::Eof);
+    }
+    let line = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 in frame"))?;
+    Ok(BoundedFrame::Line(line))
+}
 
 /// Environment variable naming the allowed roots, separated like `PATH`.
 pub const ROOT_ENV: &str = "SCULTA_MCP_ROOT";
@@ -235,5 +295,16 @@ mod tests {
             }
         }
         assert!(parse_mcp_root_args(&["--root", missing], None).is_err());
+    }
+
+    #[test]
+    fn read_bounded_frame_drains_oversized_and_recovers() {
+        let mut cursor = io::Cursor::new(b"0123456789abcdef\n{\"id\":1}\n");
+        let first = read_bounded_frame(&mut cursor, 8).expect("first frame");
+        assert_eq!(first, BoundedFrame::TooLong);
+        let second = read_bounded_frame(&mut cursor, 64).expect("second frame");
+        assert_eq!(second, BoundedFrame::Line("{\"id\":1}\n".to_string()));
+        let eof = read_bounded_frame(&mut cursor, 64).expect("eof");
+        assert_eq!(eof, BoundedFrame::Eof);
     }
 }

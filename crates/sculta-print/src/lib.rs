@@ -36,7 +36,7 @@ pub use units::{
 use sculta_core::export::{
     export_mesh_bytes, write_glb_bytes_with_unit, write_scene_glb_bytes_with_options,
 };
-use sculta_core::import::import_mesh_bytes_with_opts;
+use sculta_core::import::{import_mesh_bytes_with_opts, read_file_bounded, MAX_IMPORT_BYTES};
 use sculta_core::math::{Aabb, Vec3};
 use sculta_core::{PolyMesh, Scene, Unit};
 use sculta_lang::{eval_script, Dialect};
@@ -781,14 +781,22 @@ fn looks_like_file_path(input: &str) -> bool {
             return true;
         }
     }
-    if trimmed.starts_with('/')
+    let bytes = trimmed.as_bytes();
+    let has_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_win_drive
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
         || trimmed.starts_with("~/")
     {
         return true;
     }
-    trimmed.contains('/') && !trimmed.contains('(') && !trimmed.contains('=')
+    (trimmed.contains('/') || trimmed.contains('\\'))
+        && !trimmed.contains('(')
+        && !trimmed.contains('=')
 }
 
 pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
@@ -842,11 +850,14 @@ pub fn load_input_path_with_roots(path_or_stdin: &str, roots: &[PathBuf]) -> Res
 
     match ext.as_str() {
         "sculta" => {
-            let src = std::fs::read_to_string(path)?;
+            let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
+            let src = String::from_utf8(bytes).map_err(|e| {
+                PrintError::Lang(format!("non-UTF8 sculta script '{}': {e}", path.display()))
+            })?;
             load_sculta_script_with_roots(&src, stem, roots)
         }
         "stl" | "obj" | "glb" => {
-            let bytes = std::fs::read(path)?;
+            let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
             load_mesh_bytes(&bytes, &ext, stem)
         }
         _ => {
@@ -876,7 +887,14 @@ pub fn load_input_or_inline_with_roots(input: &str, roots: &[PathBuf]) -> Result
         return Err(PrintError::InvalidMesh("empty input".into()));
     }
     let path = Path::new(input);
-    if path.is_file() || looks_like_file_path(input) {
+    let treat_as_file = if roots.is_empty() {
+        path.is_file() || looks_like_file_path(input)
+    } else if looks_like_file_path(input) {
+        true
+    } else {
+        check_root(roots, input, "input path").is_ok() && path.is_file()
+    };
+    if treat_as_file {
         return load_input_path_with_roots(input, roots);
     }
     if input.contains('\n')

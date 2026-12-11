@@ -31,7 +31,7 @@ pub use step_import::{
     StepImportedScene, StepSolidSummary,
 };
 
-use sculta_core::import::import_mesh_bytes;
+use sculta_core::import::{import_mesh_bytes, read_file_bounded, MAX_IMPORT_BYTES};
 use sculta_core::{PolyMesh, Scene};
 use sculta_lang::{eval_script, Dialect};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,39 @@ fn check_root(roots: &[PathBuf], p: &Path, what: &str) -> Result<()> {
         .map_err(|e| CadError::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)))
 }
 
+pub(crate) fn looks_like_cad_path(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('#')
+        || trimmed.contains('|')
+        || trimmed.contains('(')
+        || trimmed.contains('=')
+    {
+        return false;
+    }
+    if let Some(ext) = Path::new(trimmed).extension().and_then(|s| s.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "sculta" | "step" | "stp" | "glb" | "obj" | "stl"
+        ) {
+            return true;
+        }
+    }
+    let bytes = trimmed.as_bytes();
+    let has_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    has_win_drive
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || trimmed.starts_with("~/")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+}
+
 /// Like [`load_cad_path`], but the file (and any `load()` in a `.sculta` script) must be under
 /// `roots` (empty = unrestricted).
 pub fn load_cad_path_with_roots(path: &Path, roots: &[PathBuf]) -> Result<LoadedCadInput> {
@@ -85,7 +118,7 @@ pub fn load_cad_path_with_roots(path: &Path, roots: &[PathBuf]) -> Result<Loaded
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = std::fs::read(path)?;
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES)?;
     load_cad_bytes_with_roots(&bytes, &ext, roots)
 }
 
@@ -139,7 +172,15 @@ pub fn load_cad_path_or_inline_with_roots(
     }
     if !trimmed.contains('\n') {
         let p = Path::new(trimmed);
-        if p.exists() && p.is_file() {
+        if roots.is_empty() {
+            if p.exists() && p.is_file() {
+                return load_cad_path_with_roots(p, roots);
+            }
+        } else if looks_like_cad_path(trimmed) {
+            // Check roots before touching disk so non-existent paths outside --root do not
+            // produce a different error from existing ones (no file-existence oracle).
+            return load_cad_path_with_roots(p, roots);
+        } else if check_root(roots, p, "input path").is_ok() && p.exists() && p.is_file() {
             return load_cad_path_with_roots(p, roots);
         }
     }

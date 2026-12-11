@@ -4,6 +4,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdir, realpath, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -19,8 +20,9 @@ export async function writeBlendFromGlbBytes(glbBytes, outPath) {
   await mkdir(dirname(outPath), { recursive: true });
   const absOut = join(await realpath(dirname(outPath)), basename(outPath));
 
-  const tmpGlb = join(tmpdir(), `sculta_blend_bridge_${process.pid}_${++seq}.glb`);
-  await writeFile(tmpGlb, glbBytes);
+  const nonce = randomBytes(12).toString("hex");
+  const tmpGlb = join(tmpdir(), `sculta_blend_bridge_${process.pid}_${++seq}_${nonce}.glb`);
+  await writeFile(tmpGlb, glbBytes, { flag: "wx", mode: 0o600 });
 
   const py =
     `import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); ` +
