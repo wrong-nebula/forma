@@ -309,6 +309,23 @@ fn pipe_surfaces_kernel_refusals_by_operation_name() {
 }
 
 #[test]
+fn pipe_open_imported_surface_points_to_solidify() {
+    // A one-triangle OBJ has three boundary edges and no cutter: the hint must not talk about one.
+    let path = std::env::temp_dir().join(format!("sculta_open_sheet_{}.obj", std::process::id()));
+    std::fs::write(&path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let load = format!("p = load({:?})", path.to_string_lossy());
+    let e = pipe_err(&load);
+    assert!(e.contains("B=3") && e.contains("| solidify(t)") && !e.contains("cutter"), "{e}");
+
+    // The hint is the way out: the same import with | solidify(t) passes strict mode.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    eval_script(&mut s, Dialect::Pipe, &format!("{load} | solidify(0.05)")).unwrap();
+    assert_eq!(s.part_names(), vec!["p".to_string()]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn pipe_radial_rejects_an_axis_that_is_not_a_letter() {
     // radial(axis=) used to read any value that is not a string, and "", as z. A bare x, y or z
     // that names a variable or part is that value, so the message says what it got.

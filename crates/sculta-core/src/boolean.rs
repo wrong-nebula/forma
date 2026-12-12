@@ -5237,9 +5237,10 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return None;
     }
-    let mut half_edges: Vec<(u32, u32, i8)> = Vec::with_capacity(mesh.faces.len() * 3);
+    let mut half_edges: Vec<(u32, u32, i8, bool)> = Vec::with_capacity(mesh.faces.len() * 3);
     for f in &mesh.faces {
         let n = f.verts.len();
+        let imported = f.has_tag("imported");
         for i in 0..n {
             let u = f.verts[i];
             let v = f.verts[(i + 1) % n];
@@ -5247,24 +5248,26 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
                 continue;
             }
             if u < v {
-                half_edges.push((u as u32, v as u32, 1));
+                half_edges.push((u as u32, v as u32, 1, imported));
             } else {
-                half_edges.push((v as u32, u as u32, -1));
+                half_edges.push((v as u32, u as u32, -1, imported));
             }
         }
     }
     if half_edges.is_empty() {
         return None;
     }
-    half_edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
+    half_edges.sort_unstable_by_key(|&(u, v, _, _)| (u, v));
 
     let mut sum = Vec3::ZERO;
     let mut bad_bb = Aabb::empty();
     let mut bad_count = 0usize;
+    // Every bad edge is a border of faces read from a file: the input is open, no cutter is involved.
+    let mut open_import = true;
     let mut i = 0;
     let m = half_edges.len();
     while i < m {
-        let (u, v, _) = half_edges[i];
+        let (u, v, _, _) = half_edges[i];
         let mut j = i + 1;
         let mut dir_sum: i32 = half_edges[i].2 as i32;
         while j < m && half_edges[j].0 == u && half_edges[j].1 == v {
@@ -5273,6 +5276,7 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
         }
         let count = j - i;
         if count != 2 || dir_sum != 0 {
+            open_import &= count == 1 && half_edges[i].3;
             let pu = mesh.verts[u as usize];
             let pv = mesh.verts[v as usize];
             if pu.is_finite() && pv.is_finite() {
@@ -5294,35 +5298,26 @@ pub fn diagnose_bad_edges(mesh: &PolyMesh) -> Option<String> {
     let plane_tol = 1e-4 * scale;
     let delta = (0.02 * scale).clamp(1e-3, 1.0);
 
-    let plane_hint = if span.z <= plane_tol && (span.x > plane_tol || span.y > plane_tol) {
-        Some(format!(
-            "coplanar at z={:.3}; extend cutter/overlap past z={:.3} by +{delta:.3}",
-            centroid.z, centroid.z
-        ))
+    let plane = if span.z <= plane_tol && (span.x > plane_tol || span.y > plane_tol) {
+        Some(('z', centroid.z))
     } else if span.x <= plane_tol && (span.y > plane_tol || span.z > plane_tol) {
-        Some(format!(
-            "coplanar at x={:.3}; extend cutter/overlap past x={:.3} by +{delta:.3}",
-            centroid.x, centroid.x
-        ))
+        Some(('x', centroid.x))
     } else if span.y <= plane_tol && (span.x > plane_tol || span.z > plane_tol) {
-        Some(format!(
-            "coplanar at y={:.3}; extend cutter/overlap past y={:.3} by +{delta:.3}",
-            centroid.y, centroid.y
-        ))
+        Some(('y', centroid.y))
     } else {
         None
     };
-
-    match plane_hint {
-        Some(ph) => Some(format!(
-            "at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges, {ph}]",
-            centroid.x, centroid.y, centroid.z
-        )),
-        None => Some(format!(
-            "at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges, span=[{:.3},{:.3},{:.3}]]; extend cutter/overlap by +{delta:.3} or nudge seam slightly",
-            centroid.x, centroid.y, centroid.z, span.x, span.y, span.z
-        )),
-    }
+    let at = format!("at ({:.3}, {:.3}, {:.3}) [{bad_count} bad edges", centroid.x, centroid.y, centroid.z);
+    const OPEN_IMPORT: &str = "the imported surface is open: | solidify(t) gives it thickness";
+    Some(match (plane, open_import) {
+        (Some((a, c)), false) => format!("{at}, coplanar at {a}={c:.3}; extend cutter/overlap past {a}={c:.3} by +{delta:.3}]"),
+        (Some((a, c)), true) => format!("{at}, coplanar at {a}={c:.3}; {OPEN_IMPORT}]"),
+        (None, false) => format!(
+            "{at}, span=[{:.3},{:.3},{:.3}]]; extend cutter/overlap by +{delta:.3} or nudge seam slightly",
+            span.x, span.y, span.z
+        ),
+        (None, true) => format!("{at}, span=[{:.3},{:.3},{:.3}]]; {OPEN_IMPORT}", span.x, span.y, span.z),
+    })
 }
 
 /// Looks for a surface sample of `probe` (vertices and face centroids) that is decisively inside
@@ -7752,5 +7747,39 @@ mod tests {
         assert!(pt.is_finite() && pt.len() < 2.0, "unexpected witness {pt:?}");
         let err2 = scene.set_part("pinched", pinched).unwrap_err().to_string();
         assert!(err2.contains("self-intersecting surface") && err2.contains("near ("), "{err2}");
+    }
+
+    #[test]
+    fn open_imported_surface_gets_a_solidify_hint_not_a_cutter_hint() {
+        // A one-triangle OBJ: three boundary edges that came from the file, not from a boolean.
+        let tri = crate::import::read_obj_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let diag = diagnose_bad_edges(&tri).expect("an open triangle has bad edges");
+        assert!(diag.contains("at (0.333, 0.333, 0.000) [3 bad edges, coplanar at z=0.000"), "{diag}");
+        assert!(diag.contains("| solidify(t)") && !diag.contains("cutter"), "{diag}");
+        let mut scene = crate::scene::Scene::new();
+        scene.strict_manifold = true;
+        let err = scene.set_part("p", tri).unwrap_err().to_string();
+        assert!(err.contains("| solidify(t)") && !err.contains("cutter"), "{err}");
+
+        // An imported box with no top: the same hint, with the plane still named.
+        let open_box = crate::import::read_obj_bytes(
+            b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\n\
+              f 1 4 3 2\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n",
+        )
+        .unwrap();
+        let diag = diagnose_bad_edges(&open_box).expect("an open box has bad edges");
+        assert!(diag.contains("coplanar at z=1.000") && diag.contains("| solidify(t)") && !diag.contains("cutter"), "{diag}");
+
+        // Bad edges that touch a face Sculta made (a boolean seam) keep the cutter hint.
+        let mut mixed = open_box;
+        let seam = mixed.faces.iter().position(|f| f.verts.iter().any(|&v| mixed.verts[v].z > 0.5)).unwrap();
+        mixed.faces[seam].tags.clear();
+        let diag = diagnose_bad_edges(&mixed).expect("still open");
+        assert!(diag.contains("extend cutter/overlap past z=1.000"), "{diag}");
+
+        // Three imported triangles on one edge: non-manifold, not open, so solidify is not the answer.
+        let fin = crate::import::read_obj_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 -1 0\nv 0 0 1\nf 1 2 3\nf 2 1 4\nf 1 2 5\n").unwrap();
+        let diag = diagnose_bad_edges(&fin).expect("a fin of three triangles has bad edges");
+        assert!(!diag.contains("solidify"), "{diag}");
     }
 }
