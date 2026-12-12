@@ -1243,22 +1243,79 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
     w.flush().map_err(|e| e.to_string())
 }
 
+/// True when an orthographic quad panel would show only a thin edge strip: its
+/// two projected extents differ by more than 8:1 (#462; counted from the part
+/// bounding boxes of 104 print scenes, 12 panels were past 8:1, nearly all flat
+/// parts seen edge-on from the front and the right).
+fn quad_panel_edge_on(a: f64, b: f64) -> bool {
+    let hi = a.max(b);
+    let lo = a.min(b);
+    hi > 0.0 && (lo <= 0.0 || hi / lo > 8.0)
+}
+
 /// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
 /// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
+/// An orthographic panel whose projected extents differ by more than 8:1 would
+/// show only an edge, so it is swapped for an isometric from another corner
+/// (labelled ISO-B/-L/-F) instead (#462). Balanced parts keep F/R/T/ISO.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
+    let bb = mesh.aabb();
+    let extents = if bb.is_valid() { bb.size() } else { Vec3::ZERO };
+    let views = quad_view_specs(extents, size);
+    render_views_to_png(mesh, size, &views, true)
+}
+
+/// The four quad panels for a part with `extents`, at total `size` pixels:
+/// F/R/T/ISO, with any edge-on orthographic panel swapped for the next
+/// alternate-corner isometric (see `quad_panel_edge_on`).
+fn quad_view_specs(extents: Vec3, size: usize) -> Vec<ViewSpec<'static>> {
     let half = size / 2;
-    let views: [ViewSpec<'_>; 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+    // Alternate isometric corners, consumed in panel order by swapped panels.
+    // Each entry: (label, look direction); the camera sits opposite it.
+    let alt_isos: [(&'static str, Vec3); 3] = [
+        ("ISO-B", Vec3::new(-1.0, -1.0, -0.78)), // from back-right-above
+        ("ISO-L", Vec3::new(1.0, -1.0, -0.78)),  // from back-left-above
+        ("ISO-F", Vec3::new(1.0, 1.0, -0.78)),   // from front-left-above
+    ];
+    let mut alt = alt_isos.iter();
+    let mut panel = |label: &'static str,
+                     cam: OrthoCam,
+                     proj: (f64, f64),
+                     vp: (i32, i32, i32, i32)|
+     -> ViewSpec<'static> {
+        if quad_panel_edge_on(proj.0, proj.1) {
+            if let Some(&(alt_label, dir)) = alt.next() {
+                return (alt_label, OrthoCam::from_dir(dir, Vec3::Z), vp);
+            }
+        }
+        (label, cam, vp)
+    };
+    vec![
+        panel(
+            "F",
+            OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z),
+            (extents.x, extents.z),
+            (0, 0, half as i32, half as i32),
+        ),
+        panel(
+            "R",
+            OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z),
+            (extents.y, extents.z),
+            (half as i32, 0, size as i32, half as i32),
+        ),
+        panel(
+            "T",
+            OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y),
+            (extents.x, extents.y),
+            (0, half as i32, half as i32, size as i32),
+        ),
         (
             "ISO",
             OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
             (half as i32, half as i32, size as i32, size as i32),
         ),
-    ];
-    render_views_to_png(mesh, size, &views, true)
+    ]
 }
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
@@ -2130,4 +2187,42 @@ mod camera_tests {
         }
         assert_eq!(fb_simd.rgb, fb_scalar.rgb);
     }
+    #[test]
+    fn quad_panels_swap_only_when_edge_on() {
+        let labels = |extents: Vec3| {
+            quad_view_specs(extents, 512)
+                .iter()
+                .map(|v| v.0)
+                .collect::<Vec<_>>()
+        };
+        // Balanced part: the conventional sheet, unchanged.
+        assert_eq!(labels(Vec3::new(1.0, 1.0, 1.0)), ["F", "R", "T", "ISO"]);
+        // Exactly 8:1 is not past the threshold.
+        assert_eq!(labels(Vec3::new(8.0, 8.0, 1.0)), ["F", "R", "T", "ISO"]);
+        // Flat plate: F and R look at the edge, T sees the face.
+        assert_eq!(
+            labels(Vec3::new(10.0, 10.0, 0.1)),
+            ["ISO-B", "ISO-L", "T", "ISO"]
+        );
+        // Long rod along X: F and T are strips, R sees the square end.
+        assert_eq!(
+            labels(Vec3::new(8.0, 0.4, 0.4)),
+            ["ISO-B", "R", "ISO-L", "ISO"]
+        );
+        // Tall thin wall: R and T look at the edge, F sees the face.
+        assert_eq!(
+            labels(Vec3::new(10.0, 0.1, 5.0)),
+            ["F", "ISO-B", "ISO-L", "ISO"]
+        );
+        // Degenerate extents keep the conventional panels.
+        assert_eq!(labels(Vec3::ZERO), ["F", "R", "T", "ISO"]);
+        assert!(quad_panel_edge_on(10.0, 0.0));
+        assert!(!quad_panel_edge_on(0.0, 0.0));
+        // The swapped sheet still renders a valid PNG.
+        let plate = make_box(10.0, 10.0, 0.1, 1);
+        let png = render_quad_png_bytes(&plate, 256).unwrap();
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.len() > 1500, "quad png too small ({} bytes)", png.len());
+    }
+
 }
