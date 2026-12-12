@@ -714,3 +714,19 @@ fn both_dialects_accept_a_single_leading_bom() {
     assert!(pipe_err("p = box(1,2,3)\n\u{feff}q = p").contains("line 2:"));
     assert!(compact_err("new p box 1 2 3\n\u{feff}del p").contains("line 2:"));
 }
+
+#[test]
+fn box_errors_state_the_exclusive_dimension_minimum() {
+    let mut scene = Scene::new();
+    for err in [
+        pipe_err("p = box(1e-12, 1, 1)"),
+        compact_err("new p box 1 1e-9 1"),
+        scene
+            .add_box("p", 1.0, 1.0, 1e-9, sculta_core::math::Vec3::ZERO)
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(err.contains("box requires finite dimensions > 1e-9"), "{err}");
+        assert!(err.contains("sx=") && err.contains("sy=") && err.contains("sz="), "{err}");
+    }
+}

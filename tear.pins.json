@@ -470,6 +470,18 @@
       "kind": "bug",
       "file": "tests/list-helpers.tear.ts",
       "token": "tpbt1_VFBCVAEBx32qYJzE-7wBAAgKAAAAAKuhkSY"
+    },
+    {
+      "id": "box-dimensions-compact",
+      "kind": "bug",
+      "file": "tests/box-dimensions.tear.ts",
+      "token": "tpbt1_VFBCVAEBTngcynnD7pkBAAMGAAAAAKXrfOc"
+    },
+    {
+      "id": "box-dimensions-pipe",
+      "kind": "bug",
+      "file": "tests/box-dimensions.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
     }
   ]
 }
