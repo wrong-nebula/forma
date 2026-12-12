@@ -1190,6 +1190,10 @@ pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "obj" => read_obj_bytes(bytes),
         "stl" => read_stl_bytes(bytes),
+        // STEP export is in core, STEP import is only in the opt-in sculta-cad: name the way there.
+        ext @ ("step" | "stp") => Err(format!(
+            "unsupported import extension '.{ext}' (supported: .glb, .obj, .stl); STEP import is in the opt-in sculta-cad: sculta-cad import-step part.{ext} --out part.glb, then load the .glb"
+        )),
         other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
     }
 }
