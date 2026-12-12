@@ -14,7 +14,7 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 
 | Dialect | CLI `--dialect` values | Structure | Formal grammar |
 | --- | --- | --- | --- |
-| `Sculta-Pipe` (default) | `pipe`, `sculta-pipe`, `a`, `default` | Expression pipeline: `name = prim \| op \| op` with multi-line `\|`, macros (`def name(p1, p2=default) = expr`), list comprehensions (`[expr for i in range(n)]`, 1/2/3-arg `range`), arithmetic (`+ - * / % sqrt sin cos tan asin acos atan atan2 abs deg rad floor ceil round min max clamp pow rand pi`, see [Expression maths](#expression-maths)), keyword arguments, and coordinate lists `at=[(x,y,z), ...]`. | `grammar/sculta_pipe.gbnf` (`spec --gbnf`) |
+| `Sculta-Pipe` (default) | `pipe`, `sculta-pipe`, `a`, `default` | Expression pipeline: `name = prim \| op \| op` with multi-line `\|`, macros (`def name(p1, p2=default) = expr`), list comprehensions (`[expr for x in range(n)]` and `[expr for x in list]`, 1/2/3-arg `range`; `[expr for (x, z) in pairs]` unpacks each tuple into names), list concatenation (`[..] + [..]`), arithmetic (`+ - * / // % sqrt sin cos tan asin acos atan atan2 abs deg rad floor ceil round min max clamp pow rand pi`, see [Expression maths](#expression-maths)), keyword arguments, and coordinate lists `at=[(x,y,z), ...]`. | `grammar/sculta_pipe.gbnf` (`spec --gbnf`) |
 | `Sculta-DSL` (compact) | `compact`, `dsl`, `sculta-dsl`, `b` | Line-oriented imperative statements (`new`, `add`, `sub`, `int`, `bev`, `shl`, `ext`, `ins`, `subdiv`, `mov`, `rot`, `scl`, `z0`, `mir`, `del`, `ckpt`, `rb`, `undo`, `units`). | Built-in EBNF (`spec --dialect compact`) |
 
 ## Expression maths
@@ -23,6 +23,7 @@ Every expression in `Sculta-Pipe` can use these, inside `at=[...]` comprehension
 
 | Name | Meaning | Error |
 | --- | --- | --- |
+| `a // b` | Floored division, as in Python: `(a // b) * b + (a % b) == a`, so `-7 // 2` is `-4` and `1.0 // 0.1` is `9`. Binds like `*`, `/`, and `%`. It is never a comment: a statement that starts with `//` is an error pointing to `#`. | `b` is `0` or non-finite result |
 | `a % b` | Floored remainder, as in Python: the result has the sign of `b`, so `-1 % 3` is `2`. Binds like `*` and `/`. | `b` is `0` |
 | `floor(x)`, `ceil(x)` | Largest whole number not above `x`, smallest not below it. | - |
 | `round(x)` | Nearest whole number; halves go away from zero (`round(2.5)` is `3`, `round(-2.5)` is `-3`). | - |

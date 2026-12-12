@@ -369,7 +369,7 @@ fn rand_is_reserved_and_checks_its_arguments_like_its_neighbours() {
 
 #[test]
 fn the_grammar_accepts_percent_and_the_new_calls() {
-    // `%` sits with `*` and `/`; the new functions are ordinary calls through the generic `call` rule.
-    assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*"#));
+    // `//` and `%` sit with `*` and `/`; the new functions are ordinary calls through the generic `call` rule.
+    assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "//" | "/" | "%") ws unary-expr)*"#));
     assert!(SPEC_PIPE_GBNF.contains(r#"call       ::= ident "(" ws-nl arg-list? ws-nl ")""#));
 }
