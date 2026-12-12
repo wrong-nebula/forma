@@ -95,6 +95,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
+| `sheet([[(x,y,z), ...], ...], t=0.02)` | Thickened surface through a grid of points (cloth, canopy, curved panel) |
 | `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `sculta-server`) |
 
@@ -121,9 +122,9 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 - **Advanced Topics (load via `sculta spec --topic <name>` or MCP `inspect({ topic })`):**
   - `deform`: `solidify(t, offset=-1.0, open_top=false)`, `deform("bend"|"twist"|"taper"|"curve"|"lattice", ...)`
   - `curves`: `bezier([...])`, `nurbs([...])`, `sweep(profile2d, path3d, scale_end=, twist=)`
-  - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `decimate(ratio=)`
+  - `uv`: `smooth(angle=35)`, `flat()`, `unwrap()`, `tangents()`, `vcolor()` (`COLOR_0`), `decimate(ratio=)`
   - `remesh`: `remesh(voxel_size=)`, `bisect(normal=, offset=)`
-  - `scene`: multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
+  - `scene`: `group("a/b")` parent nodes, `inst(proto, at=[...])` copies sharing one mesh (scatter with it, not `add`), `pivot("base")`, multi-part `--scene` / `scene: true` exports across `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`
 
 ---
 
