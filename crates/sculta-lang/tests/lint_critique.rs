@@ -220,6 +220,20 @@ fn contacts_cover_transformed_instances_and_large_assemblies() {
 }
 
 #[test]
+fn gear_bore_fits_a_default_shaft_turned_with_the_gear() {
+    // The docs promise: the 32-sided bore turns with the gear, so `cyl(bore, h)` fits it flush
+    // when it gets the same turn as the gear, and needs clearance otherwise.
+    let lint = |code: &str| eval_clean_scene(code).lint(LintOptions::default());
+    for shaft in ["cyl(5, 20) | rot(0, 0, 180 / 40)", "cyl(4.9, 20)"] {
+        let code = format!("units(\"mm\")\nwheel = gear(40, module=2, h=8, bore=5) | rot(0, 0, 180 / 40)\nshaft = {shaft}");
+        let report = lint(&code);
+        assert!(report.findings.is_empty(), "{code}\n{:?}", report.findings);
+    }
+    let unturned = lint("units(\"mm\")\nwheel = gear(40, module=2, h=8, bore=5) | rot(0, 0, 180 / 40)\nshaft = cyl(5, 20)");
+    assert!(unturned.findings.iter().any(|f| f.code == "PART_INTERSECTION"), "{:?}", unturned.findings);
+}
+
+#[test]
 fn contact_tolerance_and_disjoint_reporting() {
     // Regression: on a `units("mm")` model a 0.05 mm gap is 2.5e-5 of the pair diagonal, so the
     // default scale-relative window (5e-4) never fires and the pair was silently dropped.

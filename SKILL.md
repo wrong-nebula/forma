@@ -88,7 +88,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `sphere(r, segs=32, rings=)` | UV sphere (`rings` = latitude bands, default `max(segs/2, 12)`; set both low for a faceted ball) |
 | `torus(R, r, segs=32, rings=)` | Major radius `R` and tube radius `r` must satisfy `0 < r < R`. Use `segs` around the ring and `rings` around the tube (default `max(segs/2, 12)`). Try `segs=6, rings=4` for a low-poly ring. |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube (`segs=32`, 3..128) |
-| `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` | Involute spur gear (tooth 0 on `+X`; mesh pair at center distance `m*(z1+z2)/2` with gear 2 rotated `180/z2` deg if `z2` is even, `0` deg if `z2` is odd) |
+| `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` | Involute spur gear (tooth 0 on `+X`; mesh pair at center distance `m*(z1+z2)/2` with gear 2 rotated `180/z2` deg if `z2` is even, `0` deg if `z2` is odd; the 32-sided bore turns with the gear, so a flush shaft is `cyl(bore, h)` turned the same) |
 | `extrude2d([(x,y), ...], z0, z1, holes=)` | Extrude closed 2D polygon with optional inner holes |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z. Open profiles close to `r=0`. For a ring, repeat the first point at the end. `segs` 3..128, so `segs=5` is five-sided. |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |

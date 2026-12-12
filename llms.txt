@@ -51,7 +51,7 @@ cargo build --release
   - `cone(r0, r1, h, segs=32, axis=z)`
   - `pipe(r_out, r_in, h, segs=32, axis=z)`
   - `sphere(r, segs=32)` | `torus(R, r, segs=32)`
-  - `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` (tooth 0 on `+X`; mesh pair at center dist `m*(z1+z2)/2` with gear 2 rotated `180/z2` deg if `z2` is even, `0` deg if odd)
+  - `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0)` (tooth 0 on `+X`; mesh pair at center dist `m*(z1+z2)/2` with gear 2 rotated `180/z2` deg if `z2` is even, `0` deg if odd; the 32-sided bore turns with the gear, so a flush shaft is `cyl(bore, h)` turned the same)
   - `revolve([(r,z), ...], segs=32)` (around Z, auto-closes to `r=0`)
   - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` (XZ elliptical arc)
   - `tube([(x,y,z), ...], r=0.08, closed=false)`
