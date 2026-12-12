@@ -50,6 +50,7 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | `cyl` | `cyl(r, h, segs=32, axis=z, at=, z0=)` | `segs=6` places vertices at `k * 60` degrees. |
 | `cone` | `cone(r0, r1, h, segs=32)` | Tapered frustum or cone when `r1=0`. |
 | `sphere` | `sphere(r, segs=32, rings=)` | Closed watertight UV/polyhedral sphere. `segs` sets the longitude sectors and `rings` the latitude bands (default `max(segs/2, 12)`, range 3-48), so `sphere(r, segs=6, rings=4)` gives a low-poly ball. |
+| `icosphere` | `icosphere(r, subdiv=1)` | Geodesic sphere with no poles (Blender's Ico Sphere). `subdiv` 0..5 splits every triangle in four per level, giving 20·4^subdiv near-equal faces (80 at the default 1); past 5 the error names the face count. |
 | `torus` | `torus(R, r, segs=32, rings=)` | Major radius `R`, minor tube radius `r`. `segs` sets the segments around the ring (range 3-96) and `rings` the segments around the tube (default `max(segs/2, 12)`, range 3-48), so `torus(R, r, segs=6, rings=4)` gives a low-poly ring. |
 | `revolve` | `revolve([(r, z), ...], segs=32)` | Lathe profile around Z; auto-closes to `r = 0`. `segs` ranges 3-128, so a low count gives a faceted solid (`segs=5` is five-sided). |
 | `arc_tube` | `arc_tube(center=(x, y, z), rx=, rz=, start=-90, end=90, r=0.08)` | Swept tube along an XZ elliptical arc (degrees). |

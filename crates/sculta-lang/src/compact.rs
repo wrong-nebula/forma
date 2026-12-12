@@ -163,6 +163,34 @@ fn parse_prim(
             }
             sculta_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
         }
+        "ico" | "icosphere" => {
+            if idx >= tokens.len() {
+                return Err(format!("line {line}: ico requires r"));
+            }
+            let r = parse_f(tokens[idx], line)?;
+            idx += 1;
+            if !r.is_finite() || r <= 1e-9 {
+                return Err(format!(
+                    "line {line}: icosphere requires positive radius (r={r})"
+                ));
+            }
+            let mut subdiv = 1u32;
+            if idx < tokens.len() && !is_opt_kw(tokens[idx]) {
+                subdiv = parse_f(tokens[idx], line)? as u32;
+                idx += 1;
+            }
+            if subdiv > sculta_core::primitives::MAX_ICOSPHERE_SUBDIV {
+                return Err(format!(
+                    "line {line}: icosphere subdiv={subdiv} would make {} faces (maximum is subdiv={} with {} faces)",
+                    sculta_core::primitives::icosphere_face_count(subdiv),
+                    sculta_core::primitives::MAX_ICOSPHERE_SUBDIV,
+                    sculta_core::primitives::icosphere_face_count(
+                        sculta_core::primitives::MAX_ICOSPHERE_SUBDIV
+                    )
+                ));
+            }
+            sculta_core::primitives::make_icosphere(r, subdiv, op_id)
+        }
         "tor" | "torus" => {
             if idx + 2 > tokens.len() {
                 return Err(format!("line {line}: tor requires R r"));
@@ -327,7 +355,7 @@ fn parse_prim(
 }
 
 fn is_prim_kw(tok: &str) -> bool {
-    matches!(tok, "box" | "cyl" | "cone" | "sph" | "sphere" | "tor" | "torus" | "rev" | "arc" | "tube" | "ext2")
+    matches!(tok, "box" | "cyl" | "cone" | "sph" | "sphere" | "ico" | "icosphere" | "tor" | "torus" | "rev" | "arc" | "tube" | "ext2")
 }
 
 pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {

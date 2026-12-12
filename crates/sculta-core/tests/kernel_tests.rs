@@ -1865,3 +1865,48 @@ fn test_issue_78_high_res_twisted_loft_shell_and_cut() {
         );
     }
 }
+
+#[test]
+fn icosphere_face_counts_watertight_and_on_sphere() {
+    use sculta_core::primitives::{icosphere_face_count, make_icosphere, MAX_ICOSPHERE_SUBDIV};
+    for subdiv in 0..=3u32 {
+        let m = make_icosphere(2.0, subdiv, 1);
+        assert_eq!(
+            m.faces.len() as u64,
+            icosphere_face_count(subdiv),
+            "subdiv={subdiv}"
+        );
+        let inv = MeshInvariants::compute(&m);
+        assert!(
+            inv.is_valid_solid() && inv.genus == 0,
+            "subdiv={subdiv}: {inv:?}"
+        );
+        // Every vertex sits on the sphere.
+        for v in &m.verts {
+            assert!(
+                (v.len() - 2.0).abs() < 1e-9,
+                "subdiv={subdiv}: |v|={}",
+                v.len()
+            );
+        }
+    }
+    // Volume climbs toward the analytic sphere from below as faces flatten onto it.
+    let analytic = 4.0 / 3.0 * std::f64::consts::PI;
+    let v2 = MeshInvariants::compute(&make_icosphere(1.0, 2, 1)).volume;
+    assert!(
+        v2 < analytic && v2 > 0.96 * analytic,
+        "subdiv=2 vol={v2}, analytic={analytic}"
+    );
+    let v3 = MeshInvariants::compute(&make_icosphere(1.0, 3, 1)).volume;
+    assert!(
+        v3 < analytic && v3 > 0.99 * analytic,
+        "subdiv=3 vol={v3}, analytic={analytic}"
+    );
+    // The core clamps past the cap instead of building an unbounded mesh.
+    assert_eq!(
+        make_icosphere(1.0, 99, 1).faces.len() as u64,
+        icosphere_face_count(MAX_ICOSPHERE_SUBDIV)
+    );
+    assert!(make_icosphere(0.0, 1, 1).faces.is_empty());
+    assert!(make_icosphere(-1.0, 1, 1).faces.is_empty());
+}

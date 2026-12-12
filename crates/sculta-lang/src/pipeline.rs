@@ -589,6 +589,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "cyl" | "cylinder" | "prism" => 4,
         "cone" | "frustum" => 4,
         "sphere" => 2,
+        "icosphere" => 2,
         "torus" => 3,
         "revolve" => 2,
         "arc_tube" => 7,
@@ -692,6 +693,7 @@ const CALL_NAMES: &[&str] = &[
     "cone",
     "frustum",
     "sphere",
+    "icosphere",
     "torus",
     "revolve",
     "arc_tube",
@@ -894,6 +896,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "sphere" => &["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
+        "icosphere" => &["r", "radius", "subdiv", "subdivisions", "levels", "rot", "rotate", "at", "center", "z0"],
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
@@ -2685,6 +2688,25 @@ impl<'a> Parser<'a> {
                     None => (segs / 2).max(12),
                 };
                 sculta_core::primitives::make_sphere(r, segs, rings, op_id)
+            }
+            "icosphere" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                if !r.is_finite() || r <= 1e-9 {
+                    return Err(format!("{ctx}: icosphere requires positive radius (r={r})"));
+                }
+                let subdiv = whole_count(
+                    get_num_any(1, &["subdiv", "subdivisions", "levels"], Some(1.0))?,
+                    &ctx,
+                )?;
+                let max = sculta_core::primitives::MAX_ICOSPHERE_SUBDIV;
+                if subdiv > max as usize {
+                    return Err(format!(
+                        "{ctx}: icosphere subdiv={subdiv} would make {} faces (maximum is subdiv={max} with {} faces)",
+                        sculta_core::primitives::icosphere_face_count(subdiv as u32),
+                        sculta_core::primitives::icosphere_face_count(max)
+                    ));
+                }
+                sculta_core::primitives::make_icosphere(r, subdiv as u32, op_id)
             }
             "torus" => {
                 let maj = get_num_any(0, &["R", "major"], None)?;

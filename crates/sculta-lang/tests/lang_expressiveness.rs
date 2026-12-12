@@ -860,3 +860,29 @@ fn test_torus_rejects_minor_radius_not_below_major() {
     let (s, _) = eval_strict("ring = torus(1, 0.99)");
     assert!(s.get_part("ring").is_ok());
 }
+
+#[test]
+fn icosphere_primitive_counts_placement_and_cap() {
+    // Default subdiv=1: 80 faces, watertight under strict mode.
+    let (s, obs) = eval_strict("c = icosphere(1)");
+    assert_eq!(s.get_part("c").unwrap().faces.len(), 80, "{}", obs.text);
+    // subdiv=0 is the plain icosahedron; keyword and positional forms agree.
+    let (s, _) = eval_strict("c = icosphere(1, subdiv=0)");
+    assert_eq!(s.get_part("c").unwrap().faces.len(), 20);
+    let (s, _) = eval_strict("c = icosphere(1, 2)");
+    assert_eq!(s.get_part("c").unwrap().faces.len(), 320);
+    // Placement kwargs work like every other primitive.
+    let (s, _) = eval_strict("c = icosphere(1, at=(5, 0, 0))");
+    assert!(s.get_part("c").unwrap().aabb().min.x > 3.9);
+    let (s, _) = eval_strict("c = icosphere(1, z0=2)");
+    assert!((s.get_part("c").unwrap().aabb().min.z - 2.0).abs() < 1e-9);
+    // Past the cap the error names the face count it refused to build.
+    let mut s2 = Scene::new();
+    let err = eval_script(&mut s2, Dialect::Pipe, "c = icosphere(1, subdiv=6)").expect_err("subdiv=6");
+    assert!(err.contains("81920") && err.contains("icosphere"), "{err}");
+    assert!(s2.get_part("c").is_err());
+    // A non-positive radius is rejected like sphere's.
+    let mut s3 = Scene::new();
+    let err = eval_script(&mut s3, Dialect::Pipe, "c = icosphere(0)").expect_err("r=0");
+    assert!(err.contains("positive radius"), "{err}");
+}

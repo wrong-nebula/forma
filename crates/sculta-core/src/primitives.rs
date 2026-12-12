@@ -263,6 +263,106 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     m
 }
 
+/// Highest subdivision level `make_icosphere` builds: 20 * 4^5 faces.
+pub const MAX_ICOSPHERE_SUBDIV: u32 = 5;
+
+/// Faces of an icosphere at `subdiv`: 20, 80, 320, ... (`20 * 4^subdiv`).
+pub fn icosphere_face_count(subdiv: u32) -> u64 {
+    20u64.checked_shl(2 * subdiv).unwrap_or(u64::MAX)
+}
+
+/// Icosphere (geodesic sphere) centered at origin: the 12 vertices and 20 faces
+/// of an icosahedron, each triangle split in four per subdivision level with the
+/// new points pushed back out to the radius. No poles, near-equal triangles —
+/// the mesh Blender's Ico Sphere makes, unlike the UV sphere's sliver caps.
+/// `subdiv` is clamped to [`MAX_ICOSPHERE_SUBDIV`]; invalid radii yield an empty mesh.
+pub fn make_icosphere(radius: f64, subdiv: u32, op_id: u32) -> PolyMesh {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return PolyMesh::new();
+    }
+    let subdiv = subdiv.min(MAX_ICOSPHERE_SUBDIV);
+    let t = (1.0 + 5.0f64.sqrt()) * 0.5;
+    let raw = [
+        Vec3::new(-1.0, t, 0.0),
+        Vec3::new(1.0, t, 0.0),
+        Vec3::new(-1.0, -t, 0.0),
+        Vec3::new(1.0, -t, 0.0),
+        Vec3::new(0.0, -1.0, t),
+        Vec3::new(0.0, 1.0, t),
+        Vec3::new(0.0, -1.0, -t),
+        Vec3::new(0.0, 1.0, -t),
+        Vec3::new(t, 0.0, -1.0),
+        Vec3::new(t, 0.0, 1.0),
+        Vec3::new(-t, 0.0, -1.0),
+        Vec3::new(-t, 0.0, 1.0),
+    ];
+    let on_sphere = |p: Vec3| p.normalized() * radius;
+    let mut verts: Vec<Vec3> = raw.iter().map(|&p| on_sphere(p)).collect();
+    // Convex-hull faces by brute force over the 12 vertices: a triple is a face
+    // when every other vertex lies on one side of its plane. No hand-listed
+    // winding to get backwards; orientation follows the outward side.
+    let mut faces: Vec<[usize; 3]> = Vec::with_capacity(20);
+    for i in 0..12 {
+        for j in (i + 1)..12 {
+            for k in (j + 1)..12 {
+                let n = (verts[j] - verts[i]).cross(verts[k] - verts[i]);
+                if n.len_sq() <= 0.0 {
+                    continue;
+                }
+                let (mut pos, mut neg) = (false, false);
+                for (idx, p) in verts.iter().enumerate() {
+                    if idx == i || idx == j || idx == k {
+                        continue;
+                    }
+                    let d = n.dot(*p - verts[i]);
+                    pos |= d > 1e-9 * radius * radius;
+                    neg |= d < -1e-9 * radius * radius;
+                }
+                if pos && neg {
+                    continue;
+                }
+                faces.push(if neg { [i, j, k] } else { [i, k, j] });
+            }
+        }
+    }
+    debug_assert_eq!(faces.len(), 20, "icosahedron hull faces");
+    for _ in 0..subdiv {
+        let mut cache: std::collections::HashMap<(usize, usize), usize> =
+            std::collections::HashMap::new();
+        let mut mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| {
+            let key = (a.min(b), a.max(b));
+            if let Some(&idx) = cache.get(&key) {
+                return idx;
+            }
+            let idx = verts.len();
+            verts.push(on_sphere((verts[a] + verts[b]) * 0.5));
+            cache.insert(key, idx);
+            idx
+        };
+        let mut next = Vec::with_capacity(faces.len() * 4);
+        for &[a, b, c] in &faces {
+            let ab = mid(a, b, &mut verts);
+            let bc = mid(b, c, &mut verts);
+            let ca = mid(c, a, &mut verts);
+            next.push([a, ab, ca]);
+            next.push([ab, b, bc]);
+            next.push([bc, c, ca]);
+            next.push([ab, bc, ca]);
+        }
+        faces = next;
+    }
+    let mut m = PolyMesh::new();
+    let vids: Vec<usize> = verts.iter().map(|&p| m.add_vert(p)).collect();
+    for &[a, b, c] in &faces {
+        m.add_face(smallvec![vids[a], vids[b], vids[c]], op_id, Some("surface"));
+    }
+    m.ensure_outward_winding();
+    if m.faces.len() >= 64 {
+        m.add_certificates(true, true);
+    }
+    m
+}
+
 /// A solid ring needs a positive inner radius. With equal radii the tube
 /// pinches on the axis, and with a larger minor radius it intersects itself.
 pub fn validate_torus_radii(major: f64, minor: f64) -> Result<(), String> {
