@@ -113,6 +113,30 @@ fn unknown_checkpoint_lists_available_tags_when_non_empty() {
 }
 
 #[test]
+fn undo_with_nothing_to_undo_says_it_reverts_a_whole_eval() {
+    // undo() steps back one whole eval, not one line, so in a fresh eval there is nothing to undo.
+    let mut s = Scene::new();
+    let e = eval_script(&mut s, Dialect::Pipe, "a = box(1, 1, 1)\na = box(2, 2, 2)\nundo()").unwrap_err();
+    assert!(e.contains("nothing to undo"), "{e}");
+    assert!(
+        e.contains("checkpoint(") && e.contains("rollback("),
+        "the error must name the in-script way back: {e}"
+    );
+    let mut s = Scene::new();
+    let e = eval_script(&mut s, Dialect::Compact, "new a box 1 1 1\nnew a box 2 2 2\nundo").unwrap_err();
+    assert!(e.contains("nothing to undo"), "{e}");
+    assert!(e.contains("ckpt ") && e.contains("rb "), "the error must name the in-script way back: {e}");
+
+    // The way back the error names does work inside one script.
+    let mut s = Scene::new();
+    eval_script(&mut s, Dialect::Pipe, "a = box(1, 1, 1)\ncheckpoint(\"x\")\na = box(2, 2, 2)\nrollback(\"x\")").unwrap();
+    assert!((s.get_part("a").unwrap().aabb().size().x - 1.0).abs() < 1e-9);
+    let mut s = Scene::new();
+    eval_script(&mut s, Dialect::Compact, "new a box 1 1 1\nckpt x\nnew a box 2 2 2\nrb x").unwrap();
+    assert!((s.get_part("a").unwrap().aabb().size().x - 1.0).abs() < 1e-9);
+}
+
+#[test]
 fn pipeline_readable_tokens_named_queries_line_numbers_and_fast_disjoint_at_batch() {
     let mut s = Scene::new();
     s.strict_manifold = true;

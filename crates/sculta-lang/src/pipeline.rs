@@ -2331,7 +2331,13 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Bool(true));
             }
             "undo" => {
-                self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.undo().map_err(|e| match e {
+                    // undo() steps back a whole earlier eval; say so, since a script often expects a line.
+                    sculta_core::SceneError::NothingToUndo => format!(
+                        "{ctx}: {e} (undo() reverts a whole earlier eval, not a line of this one; inside one script use checkpoint(\"x\") ... rollback(\"x\"))"
+                    ),
+                    e => format!("{ctx}: {e}"),
+                })?;
                 self.vars.clear();
                 for (k, &v) in self.scene.scalars() {
                     self.vars.insert(k.clone(), Val::Num(v));
