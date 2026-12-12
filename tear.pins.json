@@ -482,6 +482,18 @@
       "kind": "bug",
       "file": "tests/box-dimensions.tear.ts",
       "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAGAAAAAPND28U"
+    },
+    {
+      "id": "glb-decoder-EXT_meshopt_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAMIAAAAAIJ7JDM"
+    },
+    {
+      "id": "glb-decoder-KHR_draco_mesh_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBbM9CcjMgdccBAAEIAAAAAFidMR8"
     }
   ]
 }
