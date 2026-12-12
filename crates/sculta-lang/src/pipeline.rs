@@ -3006,8 +3006,9 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             _ => {
+                // Some names are both a call and a pipe op (group, anchor): list each once.
                 let mut known: Vec<&str> = CALL_NAMES.to_vec();
-                known.extend_from_slice(PIPE_OP_NAMES);
+                known.extend(PIPE_OP_NAMES.iter().filter(|op| !CALL_NAMES.contains(op)));
                 return Err(format!(
                     "{ctx}: unknown function '{name}'{}",
                     unknown_name_hint(name, &known)

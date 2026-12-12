@@ -286,6 +286,10 @@ fn valid_mirror_and_align_axes_act_on_that_axis() {
 fn pipe_unknown_names_get_a_suggestion_and_the_accepted_list() {
     let e = pipe_err("p = bx(1,1,1)");
     assert!(e.contains("unknown function 'bx'") && e.contains("did you mean 'box'") && e.contains("accepted:"), "{e}");
+    let mut seen = std::collections::HashSet::new();
+    let accepted = e.split("accepted: ").nth(1).unwrap_or_default().split(", ");
+    let repeated: Vec<&str> = accepted.filter(|name| !seen.insert(*name)).collect();
+    assert!(repeated.is_empty(), "names listed twice: {repeated:?} in {e}");
     let e = pipe_err("p = box(1,1,1) | bevell(all, 0.1)");
     assert!(e.contains("unknown pipeline op 'bevell'") && e.contains("did you mean 'bevel'"), "{e}");
     assert!(e.contains("accepted:") && e.contains("bevel") && e.lines().count() == 1, "{e}");
