@@ -629,6 +629,17 @@ fn read_glb_geometry(
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
     let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
+    // Optional compression can coexist with uncompressed fallback data.
+    if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if matches!(name, "KHR_draco_mesh_compression" | "EXT_meshopt_compression") {
+                return Err(format!(
+                    "GLB requires glTF extension '{name}', which this importer cannot decode. \
+                     Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                ));
+            }
+        }
+    }
 
     // Determine whether to convert glTF Y-up -> Sculta Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy sculta-core 0.2/0.4 GLBs without `asset.extras.sculta_yup`

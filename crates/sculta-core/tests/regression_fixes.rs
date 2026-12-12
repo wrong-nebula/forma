@@ -935,3 +935,22 @@ fn glb_import_reads_quantized_positions() {
         assert!(inv.watertight && (inv.volume - 48.0).abs() < 1e-9, "componentType {ctype}: {inv:?}");
     }
 }
+
+#[test]
+fn glb_import_names_a_required_compression_extension() {
+    let plain = quantized_box_glb(5123, false, [0.0, 65535.0]);
+    for ext in ["KHR_draco_mesh_compression", "EXT_meshopt_compression"] {
+        let (mut doc, bin) = parse_glb(&plain);
+        doc["extensionsUsed"] = serde_json::json!(["KHR_mesh_quantization", ext]);
+        doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+        match read_glb_bytes(&assemble_glb(&doc, bin)) {
+            Ok(_) => panic!("{ext} is required but the import went ahead"),
+            Err(e) => assert!(e.contains(&format!("'{ext}'")) && e.contains("gltf-transform copy"), "{ext}: {e}"),
+        }
+        // Only used: the uncompressed data is there for loaders without a decoder, so the import goes ahead.
+        doc["extensionsRequired"] = serde_json::json!(["KHR_mesh_quantization"]);
+        let mesh = read_glb_bytes(&assemble_glb(&doc, bin))
+            .unwrap_or_else(|e| panic!("{ext} listed only in extensionsUsed: {e}"));
+        assert!((sculta_core::invariants::MeshInvariants::compute(&mesh).volume - 48.0).abs() < 1e-9, "{ext}");
+    }
+}
