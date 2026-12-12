@@ -51,10 +51,13 @@ dbg_macro = "warn"
 todo = "warn"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
-strip = "symbols"
+strip = true
+
+[profile.release.package.sculta-core]
+opt-level = 3
 
 [profile.wasm-release]
 inherits = "release"
@@ -64,8 +67,11 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+[profile.wasm-release.package.sculta-core]
+opt-level = "z"
+
 [profile.static-release]
 inherits = "release"
 lto = true
 codegen-units = 1
-strip = "symbols"
+strip = true

@@ -1000,7 +1000,7 @@ pub fn make_loft_ext(
         }
     }
     let mut ordered = sections.to_vec();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     if let Some(pair) = ordered.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(format!(
             "loft requires distinct section elevations (z={} is repeated)",

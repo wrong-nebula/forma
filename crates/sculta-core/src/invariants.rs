@@ -791,7 +791,7 @@ pub(crate) fn lint_part(
         });
     }
     let mut dims = inv.size;
-    dims.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort3_f64(&mut dims);
     let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
     if diag > 1e-12 && inv.surface_area > 1e-18 {
         let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;

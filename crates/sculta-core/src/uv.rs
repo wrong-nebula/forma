@@ -129,7 +129,9 @@ fn segment_charts(
 
     // Seed flood-fill from largest-area faces first so major surfaces claim coherent charts
     let mut seed_order: Vec<usize> = (0..nf).collect();
-    seed_order.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    crate::sort_util::sort_usize_by(&mut seed_order, |a, b| {
+        face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b))
+    });
 
     let mut face_chart = vec![usize::MAX; nf];
     let mut raw_charts: Vec<Vec<usize>> = Vec::new();
@@ -682,7 +684,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
 
     // Exact 2D Monotone-Chain Convex Hull + Exact Edge-Aligned Rotating Calipers OBB!
     let mut pts: Vec<[f64; 2]> = uvs.clone();
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
     pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
     let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -1095,22 +1097,31 @@ fn try_pack_single(
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
     let n = sizes.len();
     let mut ord_max: Vec<usize> = (0..n).collect();
-    ord_max.sort_by(|&a, &b| {
-        sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
+    crate::sort_util::sort_usize_by(&mut ord_max, |a, b| {
+        sizes[b]
+            .0
+            .max(sizes[b].1)
+            .total_cmp(&sizes[a].0.max(sizes[a].1))
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
     });
     let mut ord_area: Vec<usize> = (0..n).collect();
-    ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
+    crate::sort_util::sort_usize_by(&mut ord_area, |a, b| {
+        (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1))
+    });
     let mut ord_perim: Vec<usize> = (0..n).collect();
-    ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
+    crate::sort_util::sort_usize_by(&mut ord_perim, |a, b| {
+        (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1))
+    });
 
     let mut ord_diff: Vec<usize> = (0..n).collect();
-    ord_diff.sort_by(|&a, &b| {
-        (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
+    crate::sort_util::sort_usize_by(&mut ord_diff, |a, b| {
+        (sizes[b].0 - sizes[b].1)
+            .abs()
+            .total_cmp(&(sizes[a].0 - sizes[a].1).abs())
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
     });
     let mut ord_min: Vec<usize> = (0..n).collect();
-    ord_min.sort_by(|&a, &b| {
+    crate::sort_util::sort_usize_by(&mut ord_min, |a, b| {
         sizes[b]
             .0
             .min(sizes[b].1)
@@ -1123,10 +1134,11 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
             })
     });
     let mut ord_ratio: Vec<usize> = (0..n).collect();
-    ord_ratio.sort_by(|&a, &b| {
+    crate::sort_util::sort_usize_by(&mut ord_ratio, |a, b| {
         let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
         let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
-        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+        rb.total_cmp(&ra)
+            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
     });
 
     let all_ords = [&ord_max, &ord_area, &ord_perim, &ord_diff, &ord_min, &ord_ratio];

@@ -530,7 +530,7 @@ impl Bvh4 {
 
             // Push farthest internal children first so the closest child pops next, re-filtering
             // against any `*best_d2` improvement discovered in sibling leaves above.
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            crate::sort_util::sort_small_desc_u32_f64(&mut internal);
             for (c, lb) in internal {
                 if if allow_equal {
                     lb <= *best_d2
@@ -668,7 +668,7 @@ impl Bvh4 {
                     internal.push((c, lb));
                 }
             }
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            crate::sort_util::sort_small_desc_u32_f64(&mut internal);
             for (c, lb) in internal {
                 if lb <= *best_t {
                     stack.push((c, lb));

@@ -329,6 +329,10 @@ fn choose_hole_bridge(
     0
 }
 
+fn cmp_hole_x_desc(a: &(usize, usize, f64), b: &(usize, usize, f64)) -> std::cmp::Ordering {
+    b.2.total_cmp(&a.2)
+}
+
 /// Triangulate a CCW 2D outer polygon with zero or more CW inner holes, returning
 /// triangle index triples using the caller's mesh vertex indices.
 pub(crate) fn triangulate_polygon_with_holes_2d(
@@ -355,7 +359,7 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_by(cmp_hole_x_desc);
 
     let all_holes: Vec<&[(f64, f64)]> = holes.iter().map(|(p, _)| p.as_slice()).collect();
     let mut pending: Vec<usize> = hole_order.iter().map(|h| h.0).collect();
@@ -470,7 +474,7 @@ pub fn make_extrude_2d_with_holes(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_by(cmp_hole_x_desc);
 
     let mut stitched_pts: Vec<(f64, f64)> = outer.clone();
     let mut stitched_top: Vec<usize> = top_loops[0].clone();

@@ -571,7 +571,7 @@ fn detect_analytic_cylinders(
                 d.dot(v).atan2(d.dot(u))
             })
             .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64_asc(&mut angles);
         let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -581,7 +581,7 @@ fn detect_analytic_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64_asc(&mut gaps);
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -794,7 +794,7 @@ fn detect_cylinders(
                 (c.dot(v) - cy).atan2(c.dot(u) - cx)
             })
             .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64_asc(&mut angles);
         let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -804,7 +804,7 @@ fn detect_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64_asc(&mut gaps);
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -940,7 +940,7 @@ fn detect_cylinders(
     }
 
     // Deterministic sort: bores before bosses, then descending radius, then coordinates.
-    cylinders.sort_by(|a, b| {
+    cylinders.sort_unstable_by(|a, b| {
         let ka = if a.kind == "bore" { 0 } else { 1 };
         let kb = if b.kind == "bore" { 0 } else { 1 };
         ka.cmp(&kb)
@@ -1249,7 +1249,9 @@ fn estimate_wall_thickness(
     if valid_faces.is_empty() {
         return None;
     }
-    valid_faces.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    crate::sort_util::sort_usize_by(&mut valid_faces, |a, b| {
+        face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b))
+    });
 
     let max_rays = if tris.len() > 20_000 { 64 } else { 128 };
     let mut sample_faces: Vec<usize> = Vec::with_capacity(max_rays);
@@ -1293,7 +1295,7 @@ fn estimate_wall_thickness(
     if distances.is_empty() {
         return None;
     }
-    distances.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64_asc(&mut distances);
     let quantile = |q: f64| -> f64 {
         let n = distances.len();
         if n == 1 {
@@ -1400,7 +1402,7 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
             }
         })
         .collect();
-    planes.sort_by(|a, b| {
+    planes.sort_unstable_by(|a, b| {
         b.area
             .total_cmp(&a.area)
             .then_with(|| a.orientation.cmp(&b.orientation))

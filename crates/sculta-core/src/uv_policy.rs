@@ -301,7 +301,7 @@ pub fn extract_uv_features_cached(
     }
     let ext_v = bb_max - bb_min;
     let mut ext = [ext_v.x.abs(), ext_v.y.abs(), ext_v.z.abs()];
-    ext.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort3_f64(&mut ext);
     let ext_max = ext[2].max(1e-9);
     let aspect_mid = (ext[1] / ext_max).clamp(0.0, 1.0);
     let aspect_min = (ext[0] / ext_max).clamp(0.0, 1.0);
