@@ -247,6 +247,10 @@ impl Val {
     fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
             Val::Num(n) => Ok(*n),
+            // A bare x, y or z that names no variable or part arrives here as the axis name.
+            Val::Str(s) if matches!(s.as_str(), "x" | "y" | "z") => Err(format!(
+                "{ctx}: expected number, got axis name '{s}' (no variable '{s}' is defined)"
+            )),
             _ => Err(format!("{ctx}: expected number")),
         }
     }
