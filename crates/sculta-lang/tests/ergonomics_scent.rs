@@ -58,7 +58,7 @@ fn scene_cached_invariants_preserve_parity_across_tx_and_avoid_recomputation() {
 }
 
 #[test]
-fn observe_prints_err_header_for_invalid_open_mesh_in_non_strict_scene() {
+fn observe_prints_warn_header_for_invalid_open_mesh_in_non_strict_scene() {
     let mut open = make_box(2.0, 2.0, 2.0, 1);
     open.faces.pop(); // Remove a face -> open mesh with boundary edges
 
@@ -68,9 +68,11 @@ fn observe_prints_err_header_for_invalid_open_mesh_in_non_strict_scene() {
 
     let obs = s.observe(1.25, None);
     assert!(!obs.ok, "open mesh must set obs.ok = false");
+    // Non-strict admission is a warning, not an eval error (exit code stays 0);
+    // ERR is reserved for strict scenes. obs.ok still reports false.
     assert!(
-        obs.text.starts_with("ERR [1.25ms] parts=1"),
-        "expected ERR header, got:\n{}",
+        obs.text.starts_with("WARN [1.25ms] parts=1"),
+        "expected WARN header, got:\n{}",
         obs.text
     );
     assert!(!obs.text.starts_with("OK ["), "invalid scene must never report OK header");
@@ -81,8 +83,8 @@ fn observe_prints_err_header_for_invalid_open_mesh_in_non_strict_scene() {
     let obs_mm = s.observe(0.5, None);
     assert!(!obs_mm.ok);
     assert!(
-        obs_mm.text.starts_with("ERR [0.50ms] parts=1 unit=mm"),
-        "expected ERR header with unit, got:\n{}",
+        obs_mm.text.starts_with("WARN [0.50ms] parts=1 unit=mm"),
+        "expected WARN header with unit, got:\n{}",
         obs_mm.text
     );
 }

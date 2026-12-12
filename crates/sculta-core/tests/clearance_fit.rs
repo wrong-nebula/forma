@@ -138,3 +138,33 @@ fn translated_boxes_agree_with_analytical_distance() {
         }
     }
 }
+
+#[test]
+fn remesh_diagonal_edge_pinch_is_manifold() {
+    // Two cubes touching along one vertical edge: the voxel sign field has a
+    // 2x2 checkerboard diagonal, which used to survive the pinch-elimination
+    // pass (it filled the already-inside diagonal) and emit NM edges.
+    let mut mesh = bar(1.0, 1.0, 1.0, Vec3::ZERO);
+    mesh.append_mesh(&bar(1.0, 1.0, 1.0, Vec3::new(1.0, 1.0, 0.0)));
+    for voxel in [0.3, 0.22, 0.17] {
+        let r = sculta_core::remesh::remesh_voxel(&mesh, voxel, 0).expect("remesh");
+        let inv = sculta_core::invariants::MeshInvariants::compute(&r);
+        assert_eq!(inv.non_manifold_edges, 0, "voxel {voxel}: NM edges remain");
+        assert_eq!(inv.boundary_edges, 0, "voxel {voxel}: boundary edges remain");
+        assert!(inv.watertight, "voxel {voxel}: not watertight");
+    }
+}
+
+#[test]
+fn clearance_flush_contact_is_not_penetration() {
+    let a = bar(1.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 0.5));
+    let b = bar(1.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 1.5));
+    let hit = clearance(&a, &b);
+    assert!(hit.contact && !hit.penetrating, "flush mate: {hit:?}");
+    assert!(hit.summary("a", "b").contains("CONTACT"));
+
+    let c = bar(1.0, 1.0, 1.0, Vec3::new(0.0, 0.0, 1.0));
+    let hit = clearance(&a, &c);
+    assert!(hit.penetrating && !hit.contact, "overlap: {hit:?}");
+    assert!(hit.summary("a", "c").contains("INTERSECTING"));
+}

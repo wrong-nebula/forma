@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "sculta-print"
-version = "0.4.2"
+version = "0.4.6"
 dependencies = [
  "sculta-core",
  "sculta-lang",

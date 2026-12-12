@@ -6440,6 +6440,83 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     ta0.max(tb0) < ta1.min(tb1) - plane_eps
 }
 
+/// Boolean-union every shell of a multi-component mesh into one solid
+/// (disjoint shells are appended without a boolean pass). This is the
+/// `load(..., union=true)` path for imported scenes whose parts overlap:
+/// strict mode rejects overlapping shells in one part, and unioning them
+/// produces the single watertight solid the caller actually wants.
+pub fn union_components(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
+    let n_faces = mesh.faces.len();
+    if n_faces < 2 {
+        return Ok(mesh.clone());
+    }
+    // Label shells by union-find over faces sharing a vertex.
+    let mut parent: Vec<u32> = (0..n_faces as u32).collect();
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let gp = parent[parent[x as usize] as usize];
+            parent[x as usize] = gp;
+            x = gp;
+        }
+        x
+    }
+    let mut first_face_of_vert: Vec<i64> = vec![-1; mesh.verts.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        for &vi in &f.verts {
+            if vi >= mesh.verts.len() {
+                continue;
+            }
+            let prev = first_face_of_vert[vi];
+            if prev < 0 {
+                first_face_of_vert[vi] = fi as i64;
+            } else {
+                let (ra, rb) = (find(&mut parent, fi as u32), find(&mut parent, prev as u32));
+                if ra != rb {
+                    parent[rb as usize] = ra;
+                }
+            }
+        }
+    }
+    let mut shells: Vec<Vec<usize>> = Vec::new();
+    let mut root_to_idx: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for fi in 0..n_faces {
+        let r = find(&mut parent, fi as u32);
+        let idx = *root_to_idx.entry(r).or_insert_with(|| {
+            shells.push(Vec::new());
+            shells.len() - 1
+        });
+        shells[idx].push(fi);
+    }
+    if shells.len() <= 1 {
+        return Ok(mesh.clone());
+    }
+    // Largest shell first so the accumulator starts from the dominant solid.
+    shells.sort_by_key(|sh| std::cmp::Reverse(sh.len()));
+    let submesh = |face_ids: &[usize]| -> PolyMesh {
+        let mut m = PolyMesh::new();
+        m.verts = mesh.verts.clone();
+        m.materials = mesh.materials.clone();
+        m.smooth_angle_deg = mesh.smooth_angle_deg;
+        m.weighted_normals = mesh.weighted_normals;
+        m.faces = face_ids.iter().map(|&fi| mesh.faces[fi].clone()).collect();
+        m.compact_unused_verts();
+        m
+    };
+    let mut acc = submesh(&shells[0]);
+    let mut acc_bb = acc.aabb();
+    for shell in shells.iter().skip(1) {
+        let part = submesh(shell);
+        let bb = part.aabb();
+        if acc_bb.is_valid() && bb.is_valid() && !acc_bb.overlaps(&bb, 1e-9) {
+            acc.append_mesh(&part);
+        } else {
+            acc = boolean_op(&acc, &part, BoolOp::Union, None, op_id)?;
+        }
+        acc_bb = acc.aabb();
+    }
+    Ok(acc)
+}
+
 pub(crate) fn connected_face_groups(mesh: &PolyMesh) -> Vec<Vec<usize>> {
     let n_faces = mesh.faces.len();
     // 1. Sort-based face-edge Union-Find to partition connected shell components
