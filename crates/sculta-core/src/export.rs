@@ -2748,6 +2748,87 @@ pub fn write_step_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<
     w.flush().map_err(|e| e.to_string())
 }
 
+/// Known unsupported export requests, mapped to the closest format this build can write.
+///
+/// `.fbx` is the common DCC and game-engine ask: the documented route is to write `.glb`
+/// and convert it in Blender or another DCC tool, so the error names that route.
+const EXPORT_ROUTES: &[(&str, &str)] = &[
+    ("3ds", "glb"),
+    ("amf", "3mf"),
+    ("blend", "glb"),
+    ("dae", "glb"),
+    ("fbx", "glb"),
+    ("gltf", "glb"),
+    ("off", "obj"),
+    ("ply", "stl"),
+    ("usd", "glb"),
+    ("usdz", "glb"),
+    ("vrml", "glb"),
+    ("wrl", "glb"),
+    ("x3d", "glb"),
+];
+
+/// Build the error for an export extension this build cannot write.
+///
+/// The supported list is always shown and the closest supported format is named, so the
+/// caller knows what to ask for instead of only what failed.
+pub(crate) fn unsupported_export_extension(kind: &str, ext: &str, supported: &[&str]) -> String {
+    let ext = ext.trim_start_matches('.').to_lowercase();
+    let list = supported
+        .iter()
+        .map(|s| format!(".{s}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut msg = format!("unsupported {kind} extension '.{ext}' (supported: {list})");
+    if let Some(closest) = closest_export_extension(&ext, supported) {
+        msg.push_str(&format!("; closest supported: .{closest}"));
+        if let Some(route) = export_route_hint(&ext).filter(|_| closest == "glb") {
+            msg.push_str(&format!(" ({route})"));
+        }
+    }
+    msg
+}
+
+/// Extra route text for a known unsupported format whose closest format is only half the answer.
+fn export_route_hint(ext: &str) -> Option<&'static str> {
+    match ext {
+        "fbx" => Some("export .glb and convert it to FBX in Blender or another DCC tool"),
+        _ => None,
+    }
+}
+
+fn closest_export_extension<'a>(ext: &str, supported: &'a [&'a str]) -> Option<&'a str> {
+    if supported.is_empty() {
+        return None;
+    }
+    if let Some((_, wanted)) = EXPORT_ROUTES.iter().find(|(from, _)| *from == ext) {
+        if let Some(found) = supported.iter().find(|s| *s == wanted) {
+            return Some(*found);
+        }
+    }
+    // Unknown format: fall back to spelling distance, keeping the declared order on ties.
+    supported
+        .iter()
+        .copied()
+        .min_by_key(|candidate| edit_distance(ext, candidate))
+}
+
+/// Levenshtein distance, used only to rank supported extensions for an unknown one.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes,
 /// treating model coordinates as metres.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
@@ -2770,8 +2851,10 @@ pub fn export_mesh_bytes_with_unit(
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
-        other => Err(format!(
-            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
+        other => Err(unsupported_export_extension(
+            "export",
+            other,
+            &["glb", "obj", "stl", "3mf", "step", "stp"],
         )),
     }
 }
@@ -2978,12 +3061,10 @@ pub(crate) fn export_mesh_with_name(
         "blend" => write_named_blend_with_unit(mesh, path, unit, name),
         _ => {
             #[cfg(not(target_arch = "wasm32"))]
-            let supported = ".glb, .obj, .stl, .3mf, .step, .blend";
+            let supported = &["glb", "obj", "stl", "3mf", "step", "stp", "blend"];
             #[cfg(target_arch = "wasm32")]
-            let supported = ".glb, .obj, .stl, .3mf, .step";
-            Err(format!(
-                "unsupported export extension '.{ext}' (supported: {supported})"
-            ))
+            let supported = &["glb", "obj", "stl", "3mf", "step", "stp"];
+            Err(unsupported_export_extension("export", &ext, supported))
         }
     }
 }
