@@ -1,3 +1,4 @@
+use sculta_core::{LintOptions, LintProfile};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -224,6 +225,21 @@ fn missing_script_serializes_error_in_json_mode() {
     assert!(out_text.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out_text.stderr);
     assert!(stderr.starts_with("ERR: cannot read "), "{stderr}");
+}
+
+#[test]
+fn help_gives_the_contact_tolerance_default_each_lint_profile_uses() {
+    let (code, help, _) = run_sculta(&["--help"], "");
+    assert_eq!(code, 0);
+    let start = help.find("--contact-tolerance L ").unwrap_or_else(|| panic!("no --contact-tolerance in help: {help}"));
+    let end = help[start..].find("--report-disjoint").map_or(help.len(), |n| start + n);
+    let line = help[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let general = LintOptions::for_profile(LintProfile::General).grazing_ratio;
+    let mechanical = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
+    assert_eq!(mechanical, LintOptions::for_profile(LintProfile::Print).grazing_ratio);
+    assert!(line.contains(&format!("default: {general:e} *")), "general default {general:e}: {line}");
+    assert!(line.contains(&format!("{mechanical:e} with --profile mechanical|print")), "{line}");
+    assert!(line.contains("pair") && !line.contains("scene diagonal"), "the window is per pair: {line}");
 }
 
 #[test]
