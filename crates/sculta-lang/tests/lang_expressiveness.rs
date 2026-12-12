@@ -111,6 +111,16 @@ reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)
 }
 
 #[test]
+fn at_count_over_the_cap_points_to_inst_which_places_the_same_copies() {
+    let pts = (0..513).map(|i| format!("({i}, 0, 0)")).collect::<Vec<_>>().join(", ");
+    let mut s = Scene::new();
+    let err = eval_script(&mut s, Dialect::Pipe, &format!("p = box(0.5, 0.5, 0.5, at=[{pts}])")).unwrap_err();
+    assert!(err.contains("count 513 exceeds limit (512)") && err.contains("inst(shape, at=[...])"), "err={err}");
+    let (_, obs) = eval_strict(&format!("p = inst(box(0.5, 0.5, 0.5), at=[{pts}], name=\"b\")"));
+    assert!(obs.text.contains("insts=513"), "{}", obs.text);
+}
+
+#[test]
 fn test_parametric_def_macros() {
     let (s, _) = eval_strict(
         r#"

@@ -3025,7 +3025,8 @@ impl<'a> Parser<'a> {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
                     return Err(format!(
-                        "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})",
+                        "{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS}); \
+                         for many copies of one shape use inst(shape, at=[...])",
                         pts.len()
                     ));
                 }
