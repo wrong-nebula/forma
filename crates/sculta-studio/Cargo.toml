@@ -1,0 +1,19 @@
+[package]
+name = "sculta-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live Sculta-Pipe editor with a GPU 3D viewport"
+
+[[bin]]
+name = "sculta-studio"
+path = "src/main.rs"
+
+[dependencies]
+sculta-core = { path = "../sculta-core" }
+sculta-lang = { path = "../sculta-lang" }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true
