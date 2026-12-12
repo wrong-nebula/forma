@@ -168,6 +168,21 @@ fn pipe_rejects_a_second_expression_on_the_same_line() {
 }
 
 #[test]
+fn pipe_comments_start_with_hash_and_not_with_slashes() {
+    // What SKILL.md and docs/reference/language-and-formats.md say about comments.
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let src = "# a whole-line comment\nbase = box(4, 2, 0.4)  # after a statement\nlid = box(1, 1, 1)\n  # between pipe steps\n  | mat(\"lid #2\")";
+    eval_script(&mut s, Dialect::Pipe, src).unwrap();
+    assert_eq!(s.part_names(), vec!["base".to_string(), "lid".to_string()]);
+    assert_eq!(s.get_part("lid").unwrap().materials[0].name, "lid #2", "a # inside a string is not a comment");
+
+    for src in ["// a comment\nb = box(1,1,1)", "/* a comment */\nb = box(1,1,1)"] {
+        assert!(pipe_err(src).starts_with("line 1:"), "{src:?} must not parse as a comment");
+    }
+}
+
+#[test]
 fn pipe_rejects_duplicate_keyword_arguments() {
     for (src, key) in [
         ("p = box(sx=1, sx=2)", "sx"),

@@ -68,6 +68,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 ## 3. Sculta-Pipe Language Reference
 
 - **Syntax:** `name = expr | op | op` (multi-line `|` supported). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists or use `part = union([...])`.
+- **Comments:** `#` to the end of the line, on its own line or after a statement. `//` and `/* */` are not comments.
 - **Parametric helpers:**
   - Persistent scalars across MCP `eval` calls (`m = 2.0`, `h = 8.0`; rolled back by `tx`).
   - Macros: `def name(p1, p2=default) = expr`

@@ -8,6 +8,7 @@ Authoritative specification for Sculta's two modeling dialects, semantic selecto
 - **Default unit**: `1.0` equals one meter (`Unit::Meter`) unless overridden by `units("...")`, `--unit`, JS `{ unit }`, or HTTP `unit`.
 - **Export target**: The last assigned or modified part exports by default unless a specific `part` or multi-part `scene` export/render (`scene: true` / `--scene` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, or `.svg`) is requested.
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
+- **Comments**: In both dialects `#` starts a comment that runs to the end of the line, on a line of its own or after a statement (`base = box(4, 2, 0.4)  # plate`). In `Sculta-Pipe` a `#` inside a string is part of the string. `//` and `/* ... */` are not comments: a line that starts with `//` fails to parse.
 - **Transactional rollback**: Every `eval_script` call pushes an undo snapshot before execution and restores geometry, scalar variables, and `Scene.unit` if any statement fails or violates strict invariants.
 
 ## Dialects
