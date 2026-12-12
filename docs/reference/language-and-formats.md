@@ -147,8 +147,8 @@ Import and export support are tracked separately below for core Sculta (`sculta`
 | Base-colour and emissive images (`baseColorTexture`, `emissiveTexture`, their `images` and `samplers`) | Yes, as PNG/JPEG bytes when sampled through `TEXCOORD_0` | Yes, unchanged | Images are copied, never decoded or resized. An image sampled through another UV set, stored outside the GLB, or in another format is dropped. A material none of whose faces has UVs is written without its images; faces without UVs in a material that has some get box-projected UVs. |
 | Normal, metallic-roughness and occlusion maps | Dropped | Not exported | |
 | UV coordinates (`TEXCOORD_0`) | Yes | Yes | Imported UVs are kept; `\| unwrap(...)` replaces them with new LSCM UVs. |
-| Normals (`NORMAL`) & tangents (`TANGENT`) | Dropped | Recomputed on export | Export writes flat face normals by default, or angle-weighted smooth normals after `\| smooth(...)`; tangents are not written. |
-| Vertex colors (`COLOR_0`) | Dropped | Not exported | Per-vertex color attributes are not stored in core `PolyMesh`. |
+| Normals (`NORMAL`) & tangents (`TANGENT`) | Dropped | Recomputed on export | Normals are angle-weighted and smooth across edges under 35 degrees, so curved surfaces shade smooth and sharper edges stay hard; `\| smooth(angle)` or `\| flat()` changes one part, a bare `smooth(...)` or `flat()` every part. `TANGENT` is written after `\| unwrap(...)` or `\| tangents(...)`. |
+| Vertex colors (`COLOR_0`) | Yes | Yes, for parts that have them | `\| vcolor(...)` paints per-corner colors. Moving, rotating, scaling, `smooth()`, `mirror()`, `decimate()` and booleans (`add`, `cut`, `intersect`) preserve them. Booleans interpolate colors on split faces. Faces from an unpainted part keep their material color. |
 | Skeletons, skin weights (`JOINTS_0`/`WEIGHTS_0`), morph targets, animations, cameras & lights | Dropped | Not exported | Handled downstream in Blender or dedicated companion tools. |
 
 Import safety budgets (`crates/sculta-core/src/import.rs`): 32 MB max file size, 200,000 faces per import, 4,096 mesh instances, and 16,384 node visits.
