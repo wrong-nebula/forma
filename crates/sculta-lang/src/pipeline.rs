@@ -802,11 +802,19 @@ const PIPE_OP_NAMES: &[&str] = &[
     "group",
 ];
 
+/// Names an agent reaches for to set up a shot; a near-miss suggestion for them (`sun` -> `sin`) would mislead.
+const RENDER_SCENE_NAMES: &[&str] = &[
+    "camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light", "area_light", "env", "sky", "world",
+];
+const RENDER_SCENE_HINT: &str = " (scripts build geometry: frame a picture with `sculta render --camera frame.json`, \
+     and add cameras and lights in a renderer such as Jolteon)";
+
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     let lower = name.to_lowercase();
     let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
     let suggestion = match best {
+        _ if RENDER_SCENE_NAMES.contains(&lower.as_str()) => RENDER_SCENE_HINT.to_string(),
         Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
         _ => String::new(),
     };
