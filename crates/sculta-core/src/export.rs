@@ -11,6 +11,16 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// Explain the supported conversion route for formats that Sculta does not
+/// write directly but that are commonly requested by downstream tools.
+pub(crate) fn unsupported_export_hint(ext: &str) -> &'static str {
+    if ext.eq_ignore_ascii_case("fbx") {
+        "; for FBX, export .glb and convert it in Blender or another DCC tool"
+    } else {
+        ""
+    }
+}
+
 /// Convert a single sRGB channel `[0, 1]` to linear light (IEC 61966-2-1) for glTF 2.0 `baseColorFactor`.
 #[inline]
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
@@ -2771,7 +2781,8 @@ pub fn export_mesh_bytes_with_unit(
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(format!(
-            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
+            "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step){}",
+            unsupported_export_hint(other)
         )),
     }
 }
@@ -2982,7 +2993,8 @@ pub(crate) fn export_mesh_with_name(
             #[cfg(target_arch = "wasm32")]
             let supported = ".glb, .obj, .stl, .3mf, .step";
             Err(format!(
-                "unsupported export extension '.{ext}' (supported: {supported})"
+                "unsupported export extension '.{ext}' (supported: {supported}){}",
+                unsupported_export_hint(&ext)
             ))
         }
     }

@@ -706,6 +706,20 @@ fn project_view_bounds(verts: &[Vec3], cam: &OrthoCam) -> (f64, f64, f64, f64, f
     (u_min, u_max, v_min, v_max, d_min, d_max)
 }
 
+/// Return the area occupied by a mesh in an orthographic view.
+///
+/// A quad preview should spend its four panels on views that expose useful
+/// surface area.  Comparing projected areas lets us detect an edge-on panel
+/// without making assumptions about which world axis is "up" for a model.
+fn projected_view_area(verts: &[Vec3], cam: &OrthoCam) -> f64 {
+    let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(verts, cam);
+    (u_max - u_min).max(0.0) * (v_max - v_min).max(0.0)
+}
+
+fn is_edge_on_quad_panel(area: f64, largest_area: f64) -> bool {
+    area.is_finite() && largest_area.is_finite() && largest_area > 0.0 && area < largest_area * 0.25
+}
+
 type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 
 #[cfg(test)]
@@ -735,6 +749,54 @@ mod look_at_camera_tests {
         }
         c.ortho_height = Some(4.);
         assert!(render_camera_png_bytes(&mesh, &c).is_err());
+    }
+
+    #[test]
+    fn quad_preview_marks_flat_parts_for_oblique_panels() {
+        let flat = make_box(4.0, 2.0, 0.4, 0);
+        let front = OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+        let right = OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
+        let top = OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let largest = projected_view_area(&flat.verts, &front)
+            .max(projected_view_area(&flat.verts, &right))
+            .max(projected_view_area(&flat.verts, &top));
+
+        assert!(is_edge_on_quad_panel(
+            projected_view_area(&flat.verts, &front),
+            largest
+        ));
+        assert!(is_edge_on_quad_panel(
+            projected_view_area(&flat.verts, &right),
+            largest
+        ));
+        assert!(!is_edge_on_quad_panel(
+            projected_view_area(&flat.verts, &top),
+            largest
+        ));
+    }
+
+    #[test]
+    fn quad_preview_keeps_orthographic_panels_for_cubes() {
+        let cube = make_box(2.0, 2.0, 2.0, 0);
+        let front = OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+        let right = OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
+        let top = OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+        let largest = projected_view_area(&cube.verts, &front)
+            .max(projected_view_area(&cube.verts, &right))
+            .max(projected_view_area(&cube.verts, &top));
+
+        assert!(!is_edge_on_quad_panel(
+            projected_view_area(&cube.verts, &front),
+            largest
+        ));
+        assert!(!is_edge_on_quad_panel(
+            projected_view_area(&cube.verts, &right),
+            largest
+        ));
+        assert!(!is_edge_on_quad_panel(
+            projected_view_area(&cube.verts, &top),
+            largest
+        ));
     }
 
     #[test]
@@ -1285,10 +1347,53 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
     let half = size / 2;
+    let front = OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+    let right = OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
+    let top = OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+    let front_area = projected_view_area(&mesh.verts, &front);
+    let right_area = projected_view_area(&mesh.verts, &right);
+    let top_area = projected_view_area(&mesh.verts, &top);
+    let largest_area = front_area.max(right_area).max(top_area);
+
+    // A flat sheet otherwise spends two quadrants showing only its edge. Use
+    // a small oblique camera for those panels while keeping the usual F/R/T
+    // layout for parts whose orthographic views are informative.
+    let front_view = if is_edge_on_quad_panel(front_area, largest_area) {
+        (
+            "FA",
+            OrthoCam::from_dir(Vec3::new(-0.65, 1.0, -0.6), Vec3::Z),
+        )
+    } else {
+        ("F", front)
+    };
+    let right_view = if is_edge_on_quad_panel(right_area, largest_area) {
+        (
+            "RA",
+            OrthoCam::from_dir(Vec3::new(-1.0, 0.65, -0.6), Vec3::Z),
+        )
+    } else {
+        ("R", right)
+    };
+    let top_view = if is_edge_on_quad_panel(top_area, largest_area) {
+        (
+            "TA",
+            OrthoCam::from_dir(Vec3::new(-0.65, 0.65, -1.0), Vec3::Y),
+        )
+    } else {
+        ("T", top)
+    };
     let views: [ViewSpec<'_>; 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+        (front_view.0, front_view.1, (0, 0, half as i32, half as i32)),
+        (
+            right_view.0,
+            right_view.1,
+            (half as i32, 0, size as i32, half as i32),
+        ),
+        (
+            top_view.0,
+            top_view.1,
+            (0, half as i32, half as i32, size as i32),
+        ),
         (
             "ISO",
             OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
