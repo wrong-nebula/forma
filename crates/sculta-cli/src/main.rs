@@ -50,7 +50,7 @@ fn print_help() {
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
-           --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n\
+           --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend; .png renders, .svg draws). Repeat or separate paths with commas for eval and lint.\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
@@ -318,9 +318,11 @@ fn main() {
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
+    // Repeated --out/--render/--draw accumulate (agents naturally ask for
+    // glb+png+svg in one eval); silently keeping only the last was a trap.
     let mut out_paths: Vec<PathBuf> = Vec::new();
-    let mut render_path: Option<PathBuf> = None;
-    let mut draw_path: Option<PathBuf> = None;
+    let mut render_paths: Vec<PathBuf> = Vec::new();
+    let mut draw_paths: Vec<PathBuf> = Vec::new();
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut camera_path = None;
@@ -366,18 +368,27 @@ fn main() {
                     eprintln!("ERR: --out requires path");
                     process::exit(2);
                 }
+                let path = PathBuf::from(&args[i + 1]);
                 if is_render_cmd {
-                    render_path = Some(PathBuf::from(&args[i + 1]));
+                    render_paths.push(path);
                 } else if is_draw_cmd {
-                    draw_path = Some(PathBuf::from(&args[i + 1]));
+                    draw_paths.push(path);
                 } else {
+                    // Comma-separated lists are accepted; each path is
+                    // routed by extension so --out preview.png /
+                    // blueprint.svg work like MCP export instead of erroring.
                     for part in args[i + 1].split(',') {
                         let p = part.trim();
                         if p.is_empty() {
                             eprintln!("ERR: --out list contains an empty path ('{}')", args[i + 1]);
                             process::exit(2);
                         }
-                        out_paths.push(PathBuf::from(p));
+                        let path = PathBuf::from(p);
+                        match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
+                            Some("png") => render_paths.push(path),
+                            Some("svg") => draw_paths.push(path),
+                            _ => out_paths.push(path),
+                        }
                     }
                 }
                 i += 2;
@@ -387,7 +398,7 @@ fn main() {
                     eprintln!("ERR: --render requires PNG path");
                     process::exit(2);
                 }
-                render_path = Some(PathBuf::from(&args[i + 1]));
+                render_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--draw" => {
@@ -395,7 +406,7 @@ fn main() {
                     eprintln!("ERR: --draw requires SVG path");
                     process::exit(2);
                 }
-                draw_path = Some(PathBuf::from(&args[i + 1]));
+                draw_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--camera" if is_render_cmd => {
@@ -530,7 +541,7 @@ fn main() {
         }
     }
 
-    if is_render_cmd && render_path.is_none() {
+    if is_render_cmd && render_paths.is_empty() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
     }
@@ -538,14 +549,14 @@ fn main() {
         eprintln!("ERR: --camera supplies both view and image dimensions");
         process::exit(2)
     }
-    if is_draw_cmd && draw_path.is_none() {
+    if is_draw_cmd && draw_paths.is_empty() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
-    if let Some(ref png) = render_path {
+    for png in &render_paths {
         require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
     }
-    if let Some(ref svg) = draw_path {
+    for svg in &draw_paths {
         require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
     }
 
@@ -585,7 +596,7 @@ fn main() {
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(mut obs) => {
             let total_objs = scene.part_names().len() + scene.total_instance_count();
-            let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
+            let wrote_any = !out_paths.is_empty() || !render_paths.is_empty() || !draw_paths.is_empty();
             if !export_scene && wrote_any && total_objs > 1 {
                 let last = scene.last_part_name().unwrap_or("last");
                 let note = format!(
@@ -615,19 +626,8 @@ fn main() {
                 }
                 process::exit(1);
             };
-            for out in out_paths.iter().chain(render_path.iter()) {
-                if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-                    let res = if let Some(ref path) = camera_path {
-                        camera::render(&scene, export_scene, path, out)
-                    } else if export_scene {
-                        scene.render_preview_scene_view(out, render_size, &render_view)
-                    } else {
-                        scene.render_preview_view(out, None, render_size, &render_view)
-                    };
-                    if let Err(e) = res {
-                        fail_output(format!("render failed: {e}"));
-                    }
-                } else if export_scene {
+            for out in &out_paths {
+                if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
                         fail_output(format!("scene export failed: {e}"));
                     }
@@ -635,7 +635,19 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref svg) = draw_path {
+            for png in &render_paths {
+                let res = if let Some(ref path) = camera_path {
+                    camera::render(&scene, export_scene, path, png)
+                } else if export_scene {
+                    scene.render_preview_scene_view(png, render_size, &render_view)
+                } else {
+                    scene.render_preview_view(png, None, render_size, &render_view)
+                };
+                if let Err(e) = res {
+                    fail_output(format!("render failed: {e}"));
+                }
+            }
+            for svg in &draw_paths {
                 let res = if export_scene {
                     scene.export_blueprint_svg_scene(svg)
                 } else {

@@ -1,7 +1,10 @@
 //! Pure-Rust Surface Nets Voxel Remesher (~15 KB compiled vs Blender's 63 MB OpenVDB)
 //! + Plane Bisect (`bisect_mesh`).
 
-use crate::boolean::{boolean_op, BoolOp};
+use crate::boolean::{
+    boolean_op, check_overlapping_components, check_self_intersections, BoolOp, OverlapCheck,
+    SELF_INTERSECTION_BUDGET,
+};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -11,6 +14,60 @@ use smallvec::smallvec;
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
 /// than brute-force O(N^3 * T) winding numbers while staying 100% watertight and deterministic!
 pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
+    // Surface Nets can still emit non-manifold pinch edges on thin/complex
+    // structures (railings, lettering, overlapping shells) at particular grid
+    // alignments. Retry on a deterministic ladder of slightly perturbed voxel
+    // sizes and return the first manifold result; the requested size is tried
+    // first, so well-behaved inputs are bit-identical to a single pass.
+    let bb = mesh.aabb();
+    let diag = bb.size().len().max(1e-4);
+    let base_h = if voxel_size.is_finite() && voxel_size > 1e-5 {
+        voxel_size
+    } else {
+        diag / 28.0
+    };
+    let mut best: Option<(usize, PolyMesh)> = None;
+    // (voxel scale, Taubin smoothing passes): snapping+smoothing can fold quads
+    // through each other near thin features, so later rungs drop smoothing.
+    for (scale, smooth) in [
+        (1.0, 2usize),
+        (1.07, 2),
+        (0.93, 2),
+        (1.0, 0),
+        (1.07, 0),
+        (0.93, 0),
+        (1.15, 0),
+        (0.85, 0),
+        (1.25, 0),
+        (0.75, 0),
+    ] {
+        let cand = remesh_voxel_once(mesh, base_h * scale, op_id, smooth)?;
+        let inv = MeshInvariants::compute(&cand);
+        let mut bad = inv.non_manifold_edges + inv.boundary_edges;
+        if !inv.watertight || !inv.consistent_winding {
+            bad += 1000;
+        }
+        if inv.watertight && bad == 0 {
+            // Manifold is not enough: snapped/smoothed quads can still fold
+            // through each other near thin features, and disjoint islands can
+            // overlap. Strict mode rejects both, so keep searching the ladder.
+            if check_overlapping_components(&cand) == OverlapCheck::Overlap
+                || check_self_intersections(&cand, SELF_INTERSECTION_BUDGET) == OverlapCheck::Overlap
+            {
+                bad += 1;
+            }
+        }
+        if inv.watertight && bad == 0 {
+            return Ok(cand);
+        }
+        if best.as_ref().is_none_or(|(b, _)| bad < *b) {
+            best = Some((bad, cand));
+        }
+    }
+    Ok(best.expect("ladder is non-empty").1)
+}
+
+fn remesh_voxel_once(mesh: &PolyMesh, voxel_size: f64, op_id: u32, taubin_passes: usize) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("remesh: empty mesh".into());
     }
@@ -438,7 +495,6 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     // Taubin smoothing passes (volume-preserving)
     let taubin_lambda: f64 = 0.2863;
     let taubin_mu: f64 = -0.3008;
-    let taubin_passes: usize = 2;
     let nv = out.verts.len();
     let mut nbrs: Vec<Vec<usize>> = vec![Vec::with_capacity(6); nv];
     for f in &out.faces {

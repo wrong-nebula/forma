@@ -1721,7 +1721,7 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
             &json!({ "code": "clash = box(2, 2, 2, at=(0.5, 0, 0.5))\nfloat = box(1, 1, 1, z0=2.5004)" }),
         );
         assert!(!dirty.is_error, "{}", dirty.text);
-        assert!(dirty.text.contains("lint[WARN|PART_INTERSECTION]"), "{}", dirty.text);
+        assert!(dirty.text.contains("lint[INFO|PART_INTERSECTION]"), "{}", dirty.text);
         assert!(dirty.text.contains("lint[WARN|GRAZING_GAP]"), "{}", dirty.text);
 
         // Partial eval(out=[...]) failure preserves obs.text and reports committed revision

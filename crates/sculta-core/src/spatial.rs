@@ -12,9 +12,17 @@ use std::f64::consts::PI;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClearanceReport {
     pub min_distance: f64,
+    /// Volumetric interpenetration only; a flush mate reports `flush_contact`
+    /// (alias `contact`) instead, matching `classify_pair_contact` / lint.
     pub intersecting: bool,
     #[serde(default)]
     pub flush_contact: bool,
+    /// Same as `intersecting`, named for the flush-vs-penetration distinction.
+    #[serde(default)]
+    pub penetrating: bool,
+    /// Same as `flush_contact`: face-to-face contact without interpenetration.
+    #[serde(default)]
+    pub contact: bool,
     pub closest_a: [f64; 3],
     pub closest_b: [f64; 3],
     pub aabb_gap: [f64; 3],
@@ -22,7 +30,7 @@ pub struct ClearanceReport {
 
 impl ClearanceReport {
     pub fn summary(&self, a_name: &str, b_name: &str) -> String {
-        if self.intersecting {
+        if self.penetrating {
             format!(
                 "clearance({a_name}, {b_name}): INTERSECTING (min_dist=0.0000, aabb_gap=[{:.3},{:.3},{:.3}])",
                 self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
@@ -585,10 +593,14 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         }
     };
 
+    let penetrating = intersecting;
+    let contact = flush_contact;
     ClearanceReport {
         min_distance: if intersecting || flush_contact { 0.0 } else { d2.sqrt() },
         intersecting,
         flush_contact,
+        penetrating,
+        contact,
         closest_a: pa.to_array(),
         closest_b: pb.to_array(),
         aabb_gap: gap,

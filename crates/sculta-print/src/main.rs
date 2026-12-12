@@ -409,8 +409,25 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         for (name, st) in &report.checks {
             println!("  check {name}: {}", status_tag(*st));
         }
+        // Text output is agent-facing: dedup identical issues and cap the
+        // list (a complex part emitted 349 lines, 98 unique). --json keeps
+        // the full issue list.
+        let mut seen: Vec<String> = Vec::new();
+        let mut shown = 0usize;
         for iss in &report.issues {
-            println!("  [{:?}] {}: {}", iss.severity, iss.check, iss.message);
+            let line = format!("  [{:?}] {}: {}", iss.severity, iss.check, iss.message);
+            if seen.contains(&line) {
+                continue;
+            }
+            seen.push(line.clone());
+            if shown < 40 {
+                println!("{line}");
+                shown += 1;
+            }
+        }
+        let hidden = report.issues.len() - shown;
+        if hidden > 0 {
+            println!("  ... and {hidden} more issue(s) ({} unique; use --json for all)", seen.len());
         }
         if let Some(ref hm) = heatmap_path {
             println!("  heatmap: {hm}");

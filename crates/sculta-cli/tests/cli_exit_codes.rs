@@ -54,6 +54,9 @@ fn issue_84_strict_invariant_failure_exits_with_code_3() {
     let (code, _, stderr) = run_sculta(&["eval", "--strict", "-"], "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n");
     assert_eq!(code, 3, "expected exit code 3 for strict self-intersection, stderr={stderr}");
     assert!(stderr.contains("invariant violation"), "stderr={stderr}");
+    let (code_t, _, stderr_t) = run_sculta(&["eval", "--strict", "-"], "a = torus(0.5, 1)\n");
+    assert_eq!(code_t, 1, "spindle torus is a named input error, stderr={stderr_t}");
+    assert!(stderr_t.contains("minor radius"), "stderr={stderr_t}");
 
     // 2. Overlapping multi-shell array in --strict mode exits 3
     let (code2, _, stderr2) = run_sculta(
