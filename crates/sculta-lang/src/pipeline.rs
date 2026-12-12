@@ -1056,7 +1056,13 @@ impl<'a> Parser<'a> {
                 self.line()
             ));
         }
-        Ok(())
+        self.check_deadline()
+    }
+    /// Cooperative wall-clock budget (`Scene::eval_deadline`), polled per statement and per expression.
+    fn check_deadline(&self) -> Result<(), String> {
+        self.scene
+            .check_eval_deadline()
+            .map_err(|e| format!("line {}: {e}", self.line()))
     }
     fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
@@ -1103,6 +1109,7 @@ impl<'a> Parser<'a> {
                     "script exceeds maximum statement limit ({max_stmts})"
                 ));
             }
+            self.check_deadline()?;
             self.parse_stmt()?;
             if !matches!(self.peek(), Tok::Newline | Tok::Eof) {
                 return Err(format!(
