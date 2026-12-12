@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// Convert a single sRGB channel `[0, 1]` to linear light (IEC 61966-2-1) for glTF 2.0 `baseColorFactor`.
 #[inline]
-pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+pub fn srgb_to_linear(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
     if c <= 0.04045 {
         c / 12.92
@@ -35,7 +35,7 @@ pub(crate) fn linear_to_srgb(c: f32) -> f32 {
 
 /// Convert sRGB `[r, g, b, a]` (alpha stays linear per glTF 2.0) to linear `[r, g, b, a]`.
 #[inline]
-pub(crate) fn srgb_rgba_to_linear(rgba: [f32; 4]) -> [f32; 4] {
+pub fn srgb_rgba_to_linear(rgba: [f32; 4]) -> [f32; 4] {
     [
         srgb_to_linear(rgba[0]),
         srgb_to_linear(rgba[1]),

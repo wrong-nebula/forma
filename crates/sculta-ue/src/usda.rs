@@ -1,0 +1,502 @@
+//! Zero-dep OpenUSD ASCII (`.usda`) exporter for UE5.4+ Interchange / USD Stage.
+//!
+//! - Authors `upAxis = "Z"`, `metersPerUnit = 0.01`, `orientation = "rightHanded"`,
+//!   `subdivisionScheme = "none"`, and `subsetFamily:materialBind:familyType = "partition"`.
+//! - Converts Y-up RH meters in `CompiledAsset` -> Z-up RH centimeters (`(x*100, -z*100, y*100)`).
+//! - Flips UV `V` (`1.0 - v`) for OpenUSD's bottom-left origin and writes indexed `faceVarying` primvars.
+//! - Emits `UsdPreviewSurface` with `inputs:opacity` (alpha) and `inputs:diffuseColor`.
+//! - Places name-independent `purpose = "guide"` `UsdPhysics` colliders (`Collision_XX`) outside the LOD variants.
+
+use crate::collision::{quickhull_3d, verify_hull_geometry};
+use crate::hygiene::{aabb_f32, canon_f32};
+use crate::{CompiledAsset, CompiledCollider, CompiledLod};
+use sculta_core::math::Vec3;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[inline]
+fn round_7(val: f32) -> f32 {
+    let v = canon_f32(val);
+    let rounded = ((v as f64 * 10_000_000.0).round() / 10_000_000.0) as f32;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
+#[inline]
+fn yup_to_zup_cm(p: [f32; 3]) -> [f32; 3] {
+    [
+        round_7(p[0] * 100.0),
+        round_7(-p[2] * 100.0),
+        round_7(p[1] * 100.0),
+    ]
+}
+
+struct UsdColliderGeometry<'a> {
+    points: Vec<[f32; 3]>,
+    indices: Cow<'a, [u32]>,
+}
+
+/// The USD point type stores centimetres in binary32. An almost coplanar
+/// triangle can tilt when its vertices are rounded into that representation.
+/// Re-hull the serialized points if their original connectivity is invalid.
+fn collider_in_centimetres(col: &CompiledCollider) -> Result<UsdColliderGeometry<'_>, String> {
+    let pts: Vec<_> = col.positions.iter().map(|&p| yup_to_zup_cm(p)).collect();
+    let points_m: Vec<_> = pts
+        .iter()
+        .map(|p| Vec3::from_array(p.map(f64::from)) * 0.01)
+        .collect();
+    let tris: Vec<_> = col
+        .indices
+        .chunks_exact(3)
+        .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
+        .collect();
+    match verify_hull_geometry(&points_m, &tris) {
+        Ok(()) => {
+            return Ok(UsdColliderGeometry {
+                points: pts,
+                indices: Cow::Borrowed(&col.indices),
+            })
+        }
+        Err(("COLLIDER_NONCONVEX" | "COLLIDER_DEGENERATE", _)) => {}
+        Err((_, message)) => return Err(format!("{}: {message}", col.name)),
+    }
+    let source: Vec<_> = pts
+        .iter()
+        .map(|p| Vec3::from_array(p.map(f64::from)))
+        .collect();
+    let (vertices, triangles) = quickhull_3d(&source).ok_or_else(|| {
+        format!(
+            "{}: could not rebuild convex hull in USD centimetres",
+            col.name
+        )
+    })?;
+    let vertices_m: Vec<_> = vertices.iter().map(|&p| p * 0.01).collect();
+    verify_hull_geometry(&vertices_m, &triangles)
+        .map_err(|(_, message)| format!("{}: {message}", col.name))?;
+    let points: Vec<_> = vertices.into_iter().map(Vec3::to_f32_array).collect();
+    let indices: Vec<_> = triangles
+        .into_iter()
+        .flatten()
+        .map(|index| index as u32)
+        .collect();
+    Ok(UsdColliderGeometry {
+        points,
+        indices: Cow::Owned(indices),
+    })
+}
+
+#[inline]
+fn yup_to_zup_dir(n: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = [n[0] as f64, -n[2] as f64, n[1] as f64];
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1e-12 && len.is_finite() {
+        [
+            canon_f32((x / len) as f32),
+            canon_f32((y / len) as f32),
+            canon_f32((z / len) as f32),
+        ]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn push_f32(buf: &mut String, val: f32) {
+    let v = canon_f32(val);
+    let rounded = (v as f64 * 10_000_000.0).round() / 10_000_000.0;
+    if rounded == 0.0 {
+        buf.push('0');
+        return;
+    }
+    let s = format!("{rounded:.7}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    buf.push_str(if trimmed == "-0" { "0" } else { trimmed });
+}
+
+fn push_vec3_list(buf: &mut String, pts: &[[f32; 3]]) {
+    buf.push('[');
+    for (i, p) in pts.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push('(');
+        push_f32(buf, p[0]);
+        buf.push_str(", ");
+        push_f32(buf, p[1]);
+        buf.push_str(", ");
+        push_f32(buf, p[2]);
+        buf.push(')');
+    }
+    buf.push(']');
+}
+
+fn push_vec2_list(buf: &mut String, uvs: &[[f32; 2]]) {
+    buf.push('[');
+    for (i, u) in uvs.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push('(');
+        push_f32(buf, u[0]);
+        buf.push_str(", ");
+        push_f32(buf, u[1]);
+        buf.push(')');
+    }
+    buf.push(']');
+}
+
+fn push_int_list(buf: &mut String, ints: &[u32]) {
+    buf.push('[');
+    for (i, &v) in ints.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(&v.to_string());
+    }
+    buf.push(']');
+}
+
+fn sanitize_prim_name(s: &str) -> String {
+    let clean = crate::hygiene::sanitize_name(s);
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        "Prim".into()
+    } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("M_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn emit_lod_mesh(
+    buf: &mut String,
+    indent: &str,
+    prim_name: &str,
+    asset: &CompiledAsset,
+    lod: &CompiledLod,
+    mat_prims: &[String],
+) {
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut face_counts: Vec<u32> = Vec::new();
+    let mut face_indices: Vec<u32> = Vec::new();
+    let mut normals_fv: Vec<[f32; 3]> = Vec::new();
+    let mut uv0_pool: Vec<[f32; 2]> = Vec::new();
+    let mut uv0_indices: Vec<u32> = Vec::new();
+    let mut uv0_map: BTreeMap<[i64; 2], u32> = BTreeMap::new();
+    let mut has_uv1 = false;
+    let mut uv1_pool: Vec<[f32; 2]> = Vec::new();
+    let mut uv1_indices: Vec<u32> = Vec::new();
+    let mut uv1_map: BTreeMap<[i64; 2], u32> = BTreeMap::new();
+    let mut subsets: Vec<(u16, Vec<u32>)> = Vec::new();
+
+    for prim in &lod.primitives {
+        let base_v = points.len() as u32;
+        for &p in &prim.positions {
+            points.push(yup_to_zup_cm(p));
+        }
+        let mut mat_faces = Vec::with_capacity(prim.indices.len() / 3);
+        for tri in prim.indices.chunks_exact(3) {
+            let fi = face_counts.len() as u32;
+            face_counts.push(3);
+            mat_faces.push(fi);
+            for &vi_local in tri {
+                let vi = vi_local as usize;
+                face_indices.push(base_v + vi_local);
+                normals_fv.push(yup_to_zup_dir(prim.normals[vi]));
+
+                let [u, v] = prim.uv0[vi];
+                let fv = round_7(1.0 - v);
+                let u_canon = round_7(u);
+                let uk = [
+                    (u_canon as f64 * 1e7).round() as i64,
+                    (fv as f64 * 1e7).round() as i64,
+                ];
+                let ui = *uv0_map.entry(uk).or_insert_with(|| {
+                    let idx = uv0_pool.len() as u32;
+                    uv0_pool.push([u_canon, fv]);
+                    idx
+                });
+                uv0_indices.push(ui);
+
+                if let Some(ref u1s) = prim.uv1 {
+                    has_uv1 = true;
+                    let [u1, v1] = u1s[vi];
+                    let fv1 = round_7(1.0 - v1);
+                    let u1c = round_7(u1);
+                    let uk1 = [
+                        (u1c as f64 * 1e7).round() as i64,
+                        (fv1 as f64 * 1e7).round() as i64,
+                    ];
+                    let ui1 = *uv1_map.entry(uk1).or_insert_with(|| {
+                        let idx = uv1_pool.len() as u32;
+                        uv1_pool.push([u1c, fv1]);
+                        idx
+                    });
+                    uv1_indices.push(ui1);
+                }
+            }
+        }
+        if !mat_faces.is_empty() {
+            subsets.push((prim.mat_id, mat_faces));
+        }
+    }
+
+    let (bmin, bmax) = aabb_f32(&points);
+    let root_name = sanitize_prim_name(&asset.name);
+    buf.push_str(&format!("{indent}def Mesh \"{prim_name}\" (\n"));
+    let collision_schema = if asset.colliders.is_empty() {
+        ""
+    } else {
+        ", \"PhysicsCollisionAPI\""
+    };
+    buf.push_str(&format!(
+        "{indent}    prepend apiSchemas = [\"MaterialBindingAPI\"{collision_schema}]\n"
+    ));
+    buf.push_str(&format!("{indent})\n{indent}{{\n"));
+    if !asset.colliders.is_empty() {
+        // Unreal's USD Stage importer enables sibling guide collision through the render mesh.
+        buf.push_str(&format!(
+            "{indent}    bool physics:collisionEnabled = true\n"
+        ));
+    }
+    buf.push_str(&format!(
+        "{indent}    uniform token subdivisionScheme = \"none\"\n"
+    ));
+    buf.push_str(&format!(
+        "{indent}    uniform token orientation = \"rightHanded\"\n"
+    ));
+    if !subsets.is_empty() {
+        buf.push_str(&format!(
+            "{indent}    uniform token subsetFamily:materialBind:familyType = \"partition\"\n"
+        ));
+    }
+    if lod
+        .primitives
+        .iter()
+        .any(|prim| asset.materials[usize::from(prim.mat_id)].double_sided)
+    {
+        buf.push_str(&format!("{indent}    uniform bool doubleSided = true\n"));
+    }
+    buf.push_str(&format!("{indent}    float3[] extent = "));
+    push_vec3_list(buf, &[bmin, bmax]);
+    buf.push('\n');
+    buf.push_str(&format!("{indent}    int[] faceVertexCounts = "));
+    push_int_list(buf, &face_counts);
+    buf.push('\n');
+    buf.push_str(&format!("{indent}    int[] faceVertexIndices = "));
+    push_int_list(buf, &face_indices);
+    buf.push('\n');
+    buf.push_str(&format!("{indent}    point3f[] points = "));
+    push_vec3_list(buf, &points);
+    buf.push('\n');
+    buf.push_str(&format!("{indent}    normal3f[] normals = "));
+    push_vec3_list(buf, &normals_fv);
+    buf.push_str(" (\n");
+    buf.push_str(&format!(
+        "{indent}        interpolation = \"faceVarying\"\n{indent}    )\n"
+    ));
+
+    buf.push_str(&format!("{indent}    texCoord2f[] primvars:st = "));
+    push_vec2_list(buf, &uv0_pool);
+    buf.push_str(" (\n");
+    buf.push_str(&format!(
+        "{indent}        interpolation = \"faceVarying\"\n{indent}    )\n"
+    ));
+    buf.push_str(&format!("{indent}    int[] primvars:st:indices = "));
+    push_int_list(buf, &uv0_indices);
+    buf.push('\n');
+
+    if has_uv1 {
+        buf.push_str(&format!("{indent}    texCoord2f[] primvars:st1 = "));
+        push_vec2_list(buf, &uv1_pool);
+        buf.push_str(" (\n");
+        buf.push_str(&format!(
+            "{indent}        interpolation = \"faceVarying\"\n{indent}    )\n"
+        ));
+        buf.push_str(&format!("{indent}    int[] primvars:st1:indices = "));
+        push_int_list(buf, &uv1_indices);
+        buf.push('\n');
+    }
+
+    for (mat_id, faces) in subsets {
+        let mid = mat_id as usize;
+        let mname = &mat_prims[mid];
+        buf.push_str(&format!(
+            "{indent}    def GeomSubset \"mat_{mid:02}_{mname}\" (\n{indent}        prepend apiSchemas = [\"MaterialBindingAPI\"]\n{indent}    )\n{indent}    {{\n"
+        ));
+        buf.push_str(&format!(
+            "{indent}        uniform token elementType = \"face\"\n"
+        ));
+        buf.push_str(&format!(
+            "{indent}        uniform token familyName = \"materialBind\"\n"
+        ));
+        buf.push_str(&format!("{indent}        int[] indices = "));
+        push_int_list(buf, &faces);
+        buf.push('\n');
+        buf.push_str(&format!(
+            "{indent}        rel material:binding = </{root_name}/Materials/{mname}>\n"
+        ));
+        buf.push_str(&format!("{indent}    }}\n"));
+    }
+
+    buf.push_str(&format!("{indent}}}\n"));
+}
+
+pub fn emit_usda_string(asset: &CompiledAsset) -> Result<String, String> {
+    let lod0 = asset.lods.first().ok_or("CompiledAsset has no LODs")?;
+    let root_name = sanitize_prim_name(&asset.name);
+    let mut buf = String::with_capacity(64 * 1024);
+    let has_multi_lod = asset.lods.len() > 1;
+
+    buf.push_str("#usda 1.0\n(\n");
+    buf.push_str(&format!("    defaultPrim = \"{root_name}\"\n"));
+    buf.push_str("    metersPerUnit = 0.01\n");
+    buf.push_str("    upAxis = \"Z\"\n");
+    buf.push_str("    doc = \"Exported by sculta-ue\"\n)\n\n");
+
+    if has_multi_lod {
+        buf.push_str(&format!(
+            "def Xform \"{root_name}\" (\n    kind = \"component\"\n    variants = {{\n        string LOD = \"LOD0\"\n    }}\n    prepend variantSets = \"LOD\"\n)\n{{\n"
+        ));
+    } else {
+        buf.push_str(&format!(
+            "def Xform \"{root_name}\" (\n    kind = \"component\"\n)\n{{\n"
+        ));
+    }
+
+    // Shared materials scope outside VariantSet
+    buf.push_str("    def Scope \"Materials\"\n    {\n");
+    let mut mat_prims: Vec<String> = Vec::with_capacity(asset.materials.len());
+    for (i, m) in asset.materials.iter().enumerate() {
+        let mname = format!("{}_{i:02}", sanitize_prim_name(&m.name));
+        let r = m.color[0].clamp(0.0, 1.0);
+        let g = m.color[1].clamp(0.0, 1.0);
+        let b = m.color[2].clamp(0.0, 1.0);
+        let alpha = m.color[3].clamp(0.0, 1.0);
+        let transmission = m.transmission.clamp(0.0, 1.0);
+        let opacity = alpha * (1.0 - transmission);
+        let metallic = m.metallic.clamp(0.0, 1.0);
+        let roughness = m.roughness.clamp(0.0, 1.0);
+        buf.push_str(&format!(
+            "        def Material \"{mname}\"\n        {{\n            token outputs:surface.connect = </{root_name}/Materials/{mname}/PBRShader.outputs:surface>\n            def Shader \"PBRShader\"\n            {{\n                uniform token info:id = \"UsdPreviewSurface\"\n                color3f inputs:diffuseColor = ("
+        ));
+        push_f32(&mut buf, r);
+        buf.push_str(", ");
+        push_f32(&mut buf, g);
+        buf.push_str(", ");
+        push_f32(&mut buf, b);
+        buf.push_str(")\n                float inputs:metallic = ");
+        push_f32(&mut buf, metallic);
+        buf.push_str("\n                float inputs:roughness = ");
+        push_f32(&mut buf, roughness);
+        buf.push_str("\n                float inputs:opacity = ");
+        push_f32(&mut buf, opacity);
+        let ior = m.ior.clamp(1.0, 3.0);
+        if ior != 1.5 {
+            buf.push_str("\n                float inputs:ior = ");
+            push_f32(&mut buf, ior);
+        }
+        let emissive = m
+            .emissive
+            .map(|v| v.clamp(0.0, 1.0) * m.emissive_strength.max(0.0));
+        if emissive.iter().any(|&v| v > 0.0) {
+            buf.push_str("\n                color3f inputs:emissiveColor = (");
+            push_f32(&mut buf, emissive[0]);
+            buf.push_str(", ");
+            push_f32(&mut buf, emissive[1]);
+            buf.push_str(", ");
+            push_f32(&mut buf, emissive[2]);
+            buf.push(')');
+        }
+        buf.push_str("\n                token outputs:surface\n            }\n");
+        if transmission > 0.0 {
+            // UsdPreviewSurface can approximate optical transmission via opacity.
+            // Retain the inputs for consumers that can reconstruct the original material.
+            buf.push_str("            custom float sculta:transmission = ");
+            push_f32(&mut buf, transmission);
+            buf.push_str("\n            custom float sculta:alpha = ");
+            push_f32(&mut buf, alpha);
+            buf.push('\n');
+        }
+        if m.double_sided {
+            buf.push_str("            custom bool sculta:doubleSided = true\n");
+        }
+        buf.push_str("        }\n");
+        mat_prims.push(mname);
+    }
+    buf.push_str("    }\n\n");
+
+    let mut used_siblings: BTreeSet<String> = BTreeSet::new();
+    used_siblings.insert("Materials".into());
+    let mut unique_sibling = |raw: &str| -> String {
+        let base = sanitize_prim_name(raw);
+        if used_siblings.insert(base.clone()) {
+            return base;
+        }
+        let mut idx = 1usize;
+        loop {
+            let cand = format!("{base}_{idx:02}");
+            if used_siblings.insert(cand.clone()) {
+                return cand;
+            }
+            idx += 1;
+        }
+    };
+    let single_lod_mesh_name = if !has_multi_lod {
+        Some(unique_sibling(&root_name))
+    } else {
+        None
+    };
+
+    // Name-independent OpenUSD Physics collision prims outside VariantSet
+    for (ci, col) in asset.colliders.iter().enumerate() {
+        let cname = unique_sibling(&format!("Collision_{ci:02}"));
+        let UsdColliderGeometry {
+            points: pts_cm,
+            indices,
+        } = collider_in_centimetres(col)?;
+        let (bmin, bmax) = aabb_f32(&pts_cm);
+        let fc: Vec<u32> = vec![3; indices.len() / 3];
+
+        buf.push_str(&format!(
+            "    def Mesh \"{cname}\" (\n        prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsMeshCollisionAPI\"]\n    )\n    {{\n"
+        ));
+        buf.push_str("        uniform token purpose = \"guide\"\n");
+        buf.push_str("        uniform token subdivisionScheme = \"none\"\n");
+        buf.push_str("        uniform token orientation = \"rightHanded\"\n");
+        buf.push_str("        uniform token physics:approximation = \"none\"\n");
+        buf.push_str("        bool physics:collisionEnabled = true\n");
+        buf.push_str("        float3[] extent = ");
+        push_vec3_list(&mut buf, &[bmin, bmax]);
+        buf.push('\n');
+        buf.push_str("        int[] faceVertexCounts = ");
+        push_int_list(&mut buf, &fc);
+        buf.push('\n');
+        buf.push_str("        int[] faceVertexIndices = ");
+        push_int_list(&mut buf, &indices);
+        buf.push('\n');
+        buf.push_str("        point3f[] points = ");
+        push_vec3_list(&mut buf, &pts_cm);
+        buf.push_str("\n    }\n\n");
+    }
+
+    if has_multi_lod {
+        buf.push_str("    variantSet \"LOD\" = {\n");
+        for lod in &asset.lods {
+            let lod_key = format!("LOD{}", lod.level);
+            buf.push_str(&format!("        \"{lod_key}\" {{\n"));
+            emit_lod_mesh(&mut buf, "            ", &lod_key, asset, lod, &mat_prims);
+            buf.push_str("        }\n");
+        }
+        buf.push_str("    }\n");
+    } else {
+        let mesh_name = single_lod_mesh_name.as_deref().unwrap_or(&root_name);
+        emit_lod_mesh(&mut buf, "    ", mesh_name, asset, lod0, &mat_prims);
+    }
+
+    buf.push_str("}\n");
+    Ok(buf)
+}

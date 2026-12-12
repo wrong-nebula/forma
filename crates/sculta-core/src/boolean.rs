@@ -6440,7 +6440,8 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     ta0.max(tb0) < ta1.min(tb1) - plane_eps
 }
 
-pub(crate) fn connected_face_groups(mesh: &PolyMesh) -> Vec<Vec<usize>> {
+/// Group faces into shells by shared edges.
+pub fn connected_face_groups(mesh: &PolyMesh) -> Vec<Vec<usize>> {
     let n_faces = mesh.faces.len();
     // 1. Sort-based face-edge Union-Find to partition connected shell components
     let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n_faces * 4);

@@ -1090,6 +1090,21 @@ fn try_pack_single(
     Some(placed)
 }
 
+/// Pack chart rectangles in a square with a fixed gap between charts.
+pub fn pack_uv_rectangles(
+    sizes: &[(f64, f64)],
+    usable: f64,
+    gutter: f64,
+) -> Option<Vec<(f64, f64, bool)>> {
+    let mut placements = try_pack_maxrects(sizes, usable + gutter, gutter, &UvPolicy::baseline())?;
+    // The atlas packer centers each rectangle's padding. The caller sets its own outer border.
+    for (x, y, _) in &mut placements {
+        *x -= gutter * 0.5;
+        *y -= gutter * 0.5;
+    }
+    Some(placements)
+}
+
 /// Multi-strategy MaxRects packer: tries the policy's predicted `(sort, heuristic)` first,
 /// then falls back across 6 sort orders × 4 fast heuristics + ContactPoint + 2-opt swaps.
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
