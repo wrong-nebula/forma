@@ -458,8 +458,9 @@ pub unsafe extern "C" fn sculta_session_tx(
                 let tag = tag_opt.as_deref().unwrap_or("default");
                 scene.checkpoint(tag);
                 Ok(format!(
-                    "OK checkpoint '{tag}' saved (parts={})",
-                    scene.part_names().len()
+                    "OK checkpoint '{tag}' saved (parts={}, rev=r{})",
+                    scene.part_names().len(),
+                    scene.revision()
                 ))
             }
             "rollback" => {

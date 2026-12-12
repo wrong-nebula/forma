@@ -763,6 +763,7 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "parity", version: "1.0" } } },
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: parityCode, strict: true, out: [parityOut], scene: true } } },
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "clash = box(2, 2, 2, at=(0, 0, 0))", strict: true } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "parity" } } },
   ];
   const runMcpServer = (cmd, argv) =>
     new Promise((resolve, reject) => {
@@ -786,6 +787,8 @@ section(flange, 0.0)
   assert.ok(w1.includes("note: scene includes") && w1.includes("consumed helper"), `expected --scene helper note, got:\n${w1}`);
   const w2 = wasmParity[2].result.content[0].text;
   assert.ok(w2.includes("lint[WARN|PART_INTERSECTION]"), `expected auto-lint clash, got:\n${w2}`);
+  const w3 = wasmParity[3].result.content[0].text;
+  assert.match(w3, /^OK checkpoint 'parity' saved \(parts=\d+, rev=r\d+\)$/, `checkpoint text must name the revision, got:\n${w3}`);
 
   const nativeMcp = join(ROOT, "target", "release", "sculta-mcp");
   if (existsSync(nativeMcp)) {
@@ -795,6 +798,7 @@ section(flange, 0.0)
     assert.ok(!n1.includes("lint["), `native mismatch:\n${n1}`);
     assert.ok(n1.includes("note: scene includes") && n1.includes("consumed helper"), `native missing helper note:\n${n1}`);
     assert.ok(n2.includes("lint[WARN|PART_INTERSECTION]"), `native missing clash:\n${n2}`);
+    assert.equal(w3, nativeParity[3].result.content[0].text, "native/WASM tx checkpoint text");
   }
   const invalidPreview = join(tmp, "invalid-preview.png");
   const invalidPreviewGlb = join(tmp, "invalid-preview.glb");
