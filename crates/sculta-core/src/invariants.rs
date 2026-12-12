@@ -476,13 +476,23 @@ impl MeshInvariants {
     }
 
     pub fn summary_line(&self, name: &str) -> String {
-        let wt = if self.watertight && self.consistent_winding {
-            "ok"
-        } else {
-            "BAD"
-        };
+        let ok = self.watertight && self.consistent_winding;
+        let wt = if ok { "ok" } else { "BAD" };
+        // `NM` and `B` are always shown; on a bad line, also the other reasons a mesh is not watertight.
+        let mut why = String::new();
+        if !ok {
+            if self.non_manifold_verts > 0 {
+                why.push_str(&format!(" NMV={}", self.non_manifold_verts));
+            }
+            if !self.consistent_winding {
+                why.push_str(" CW=BAD");
+            }
+            if self.nan_verts > 0 {
+                why.push_str(&format!(" NaN={}", self.nan_verts));
+            }
+        }
         let mut s = format!(
-            "- {name}: V={} F={} WT={wt} NM={} B={} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
+            "- {name}: V={} F={} WT={wt} NM={} B={}{why} g={} vol={} bbox=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}] size=[{:.2},{:.2},{:.2}]",
             self.verts,
             self.faces,
             self.non_manifold_edges,
