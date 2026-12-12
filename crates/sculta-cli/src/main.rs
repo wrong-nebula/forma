@@ -1,13 +1,14 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 //!
 //! Usage:
-//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out FILE] [--render PNG] [--mode section|wire|scale] [--draw SVG] [file|-]
+//!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--mode section|wire|scale] --out preview.png [file|-]
 //!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   sculta spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   sculta version | --version | -V
 
+use sculta_core::render::RenderMode;
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
@@ -38,9 +39,9 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--mode section|wire|scale] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--pivot origin|center|base] [--smooth DEG] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
-           sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--mode section|wire|scale] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
@@ -54,6 +55,7 @@ fn print_help() {
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
+           --mode MODE           Native PNG critique mode: section|wire|scale (scale needs orthographic)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
@@ -307,6 +309,7 @@ fn main() {
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut camera_path = None;
+    let mut render_mode: Option<RenderMode> = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
 
@@ -395,6 +398,17 @@ fn main() {
                     process::exit(2);
                 }
                 render_view = args[i + 1].clone();
+                i += 2;
+            }
+            "--mode" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --mode requires value (section|wire|scale)");
+                    process::exit(2);
+                }
+                render_mode = Some(RenderMode::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: --mode: {e}");
+                    process::exit(2);
+                }));
                 i += 2;
             }
             "--strict" => {
@@ -501,6 +515,16 @@ fn main() {
         }
     }
 
+    if render_mode.is_some() && (is_lint_cmd || draw_path.is_some() || render_path.is_none()) {
+        eprintln!("ERR: --mode requires a PNG render and cannot be used with lint or draw");
+        process::exit(2);
+    }
+    if let (Some(mode), Some(path)) = (render_mode, camera_path.as_ref()) {
+        if let Err(e) = camera::validate_mode(path, mode) {
+            eprintln!("ERR: --mode: {e}");
+            process::exit(2);
+        }
+    }
     if is_render_cmd && render_path.is_none() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
@@ -592,7 +616,19 @@ fn main() {
             }
             if let Some(ref png) = render_path {
                 let res = if let Some(ref path) = camera_path {
-                    camera::render(&scene, export_scene, path, png)
+                    camera::render(
+                        &scene,
+                        export_scene,
+                        path,
+                        png,
+                        render_mode.unwrap_or(RenderMode::Default),
+                    )
+                } else if let Some(mode) = render_mode {
+                    if export_scene {
+                        scene.render_preview_scene_view_with_mode(png, render_size, &render_view, mode)
+                    } else {
+                        scene.render_preview_view_with_mode(png, None, render_size, &render_view, mode)
+                    }
                 } else if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
                 } else {

@@ -75,6 +75,11 @@ impl Frame {
         (p - self.eye).dot(self.axes.fwd)
     }
 
+    /// Orthographic pixels per model unit; `None` for perspective frames (scale mode rejects those).
+    pub(super) fn pixels_per_unit(&self) -> Option<f64> {
+        (!self.perspective).then_some(self.scale)
+    }
+
     pub fn buffer_depth(&self, d: f64) -> f64 {
         let z = if self.perspective { -1.0 / d } else { d };
         (z - self.depth_min) / self.depth_span

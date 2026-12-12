@@ -17,6 +17,51 @@ mod camera;
 pub use camera::Camera;
 use camera::Frame;
 
+/// Critique render modes layered on top of the default studio renderer.
+///
+/// `Default` is the existing renderer and is not a CLI value; the other variants are
+/// opt-in critique overlays that reuse the same projection, Z-buffer, SSAO, and PNG
+/// encoding pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Default,
+    Section,
+    Wire,
+    Scale,
+}
+
+impl RenderMode {
+    /// Parse a CLI `--mode` value. `default` is deliberately rejected: default output is
+    /// reached by omitting the flag entirely.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "section" => Ok(Self::Section),
+            "wire" => Ok(Self::Wire),
+            "scale" => Ok(Self::Scale),
+            _ => Err(format!(
+                "unknown render mode '{value}' (expected section|wire|scale)"
+            )),
+        }
+    }
+}
+
+/// Synthetic op id for the render-only section cap so it never collides with script op ids.
+const RENDER_SECTION_OP_ID: u32 = u32::MAX;
+
+const WIRE_CLAY: [f32; 3] = [0.82, 0.82, 0.80];
+const WIRE_EDGE: [u8; 3] = [32, 42, 58];
+const WIRE_MIN_EDGE_PIXELS: f64 = 2.0;
+const WIRE_MAX_TRIANGLES_PER_PIXEL: f64 = 0.05;
+
+const SCALE_TICK: [u8; 3] = [37, 99, 235];
+const SCALE_MAJOR_TICK_PX: i32 = 8;
+const SCALE_MINOR_TICK_PX: i32 = 4;
+const SCALE_MIN_TICK_SPACING_PX: f64 = 48.0;
+const SCALE_MIN_MINOR_SPACING_PX: f64 = 12.0;
+const SCALE_MINOR_DIVISIONS: f64 = 5.0;
+const SCALE_PERSPECTIVE_ERR: &str =
+    "render mode 'scale' requires an orthographic camera (ortho_height)";
+
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = const {
         RefCell::new(Framebuffer {
@@ -702,6 +747,18 @@ impl Framebuffer {
                 b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
                 b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
                 b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+                b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+                b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+                b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+                b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+                b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+                b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+                b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+                b'7' => [0b111, 0b001, 0b001, 0b001, 0b001],
+                b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+                b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+                b'-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+                b'.' => [0b000, 0b000, 0b000, 0b000, 0b010],
                 _ => [0; 5],
             };
             for (row, &bits) in glyph.iter().enumerate() {
@@ -919,30 +976,31 @@ pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u
         &[("", frame.axes, vp)], false, Some(&frame))
 }
 
-fn render_framebuffer(
-    mesh: &PolyMesh,
-    width: usize,
-    height: usize,
-    views: &[ViewSpec<'_>],
-    draw_crosshairs: bool,
-    frame: Option<&Frame>,
-) -> Result<Vec<u8>, String> {
-    if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
-        return Err("cannot render empty mesh".into());
-    }
+struct RenderTri {
+    verts: [usize; 3],
+    face_n: Vec3,
+    corner_n: [Vec3; 3],
+    is_smooth: bool,
+    base: [f32; 3],
+    emissive: [f32; 3],
+    alpha: f32,
+    double_sided: bool,
+}
 
-    // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
-    struct RenderTri {
-        verts: [usize; 3],
-        face_n: Vec3,
-        corner_n: [Vec3; 3],
-        is_smooth: bool,
-        base: [f32; 3],
-        emissive: [f32; 3],
-        alpha: f32,
-        double_sided: bool,
-    }
+/// View-independent render data extracted once per mesh (or once per sectioned view).
+struct PreparedMesh {
+    tris: Vec<RenderTri>,
+    feature_edges: Vec<(usize, usize)>,
+    translucent: Vec<bool>,
+}
 
+fn prepare_mesh(mesh: &PolyMesh) -> PreparedMesh {
+    prepare_mesh_with_opacity(mesh, false)
+}
+
+/// `force_opaque` treats every face as opaque (wire clay mode), so translucent faces also
+/// contribute feature edges and never enter the alpha-blended pass.
+fn prepare_mesh_with_opacity(mesh: &PolyMesh, force_opaque: bool) -> PreparedMesh {
     let corner_normals = if mesh.smooth_angle_deg.is_some() {
         Some(mesh.compute_corner_normals_flat())
     } else {
@@ -951,7 +1009,7 @@ fn render_framebuffer(
 
     let mut tris: Vec<RenderTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut face_translucent: Vec<bool> = Vec::with_capacity(mesh.faces.len());
+    let mut translucent: Vec<bool> = Vec::with_capacity(mesh.faces.len());
     let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
@@ -992,8 +1050,11 @@ fn render_framebuffer(
                 alpha = avg[3].clamp(0.0, 1.0);
             }
         }
+        if force_opaque {
+            alpha = 1.0;
+        }
         let is_trans = alpha < 0.995;
-        face_translucent.push(is_trans);
+        translucent.push(is_trans);
         let nv_f = f.verts.len();
         if !is_trans {
             for i in 0..nv_f {
@@ -1043,7 +1104,6 @@ fn render_framebuffer(
             }
         }
     }
-    let _ = &face_translucent;
 
     // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
@@ -1070,24 +1130,343 @@ fn render_framebuffer(
         ei = ej;
     }
 
-    // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
-    let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
+    PreparedMesh {
+        tris,
+        feature_edges,
+        translucent,
+    }
+}
+
+/// Prepare render data for `mode`; only wire mode deviates from the default extraction.
+fn prepare_for_mode(mesh: &PolyMesh, mode: RenderMode) -> PreparedMesh {
+    if mode != RenderMode::Wire {
+        return prepare_mesh(mesh);
+    }
+    let mut prepared = prepare_mesh_with_opacity(mesh, true);
+    for t in &mut prepared.tris {
+        t.base = WIRE_CLAY;
+        t.emissive = [0.0, 0.0, 0.0];
+    }
+    prepared
+}
+
+/// Cut `mesh` on the current view's bounding-box depth mid-plane, keeping the far half so the
+/// planar `bisect_cap` faces the camera.
+fn section_cut(mesh: &PolyMesh, cam: &OrthoCam) -> Result<PolyMesh, String> {
+    let (_, _, _, _, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
+    let d_mid = 0.5 * (d_min + d_max);
+    let mut cut = crate::remesh::bisect_mesh(mesh, cam.fwd, d_mid, true, RENDER_SECTION_OP_ID)?;
+    cut.smooth_angle_deg = mesh.smooth_angle_deg;
+    cut.weighted_normals = mesh.weighted_normals;
+    Ok(cut)
+}
+
+/// Deterministic hidden-line density policy: dense meshes stay readable by dropping the overlay.
+fn wire_overlay_enabled(triangles: usize, covered_pixels: usize) -> bool {
+    let density = triangles as f64 / covered_pixels.max(1) as f64;
+    density <= WIRE_MAX_TRIANGLES_PER_PIXEL
+}
+
+fn projected_triangle_in_view(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    vp: (i32, i32, i32, i32),
+) -> bool {
+    let min_x = p0[0].min(p1[0]).min(p2[0]);
+    let max_x = p0[0].max(p1[0]).max(p2[0]);
+    let min_y = p0[1].min(p1[1]).min(p2[1]);
+    let max_y = p0[1].max(p1[1]).max(p2[1]);
+    max_x >= vp.0 as f32 && min_x <= vp.2 as f32 && max_y >= vp.1 as f32 && min_y <= vp.3 as f32
+}
+
+fn count_covered(fb: &Framebuffer, vp: (i32, i32, i32, i32)) -> usize {
+    let x0 = vp.0.max(0) as usize;
+    let x1 = (vp.2.max(0) as usize).min(fb.w);
+    let y0 = vp.1.max(0) as usize;
+    let y1 = (vp.3.max(0) as usize).min(fb.h);
+    if x0 >= x1 || y0 >= y1 {
+        return 0;
+    }
+    let mut covered = 0usize;
+    for y in y0..y1 {
+        let row = y * fb.w;
+        covered += fb.zbuf[row + x0..row + x1].iter().filter(|&&z| z < 2.0).count();
+    }
+    covered
+}
+
+/// Affine map from a model coordinate along one view axis to a pixel coordinate.
+#[derive(Clone, Copy)]
+struct AxisMap {
+    base: f64,
+    origin: f64,
+    ppu: f64,
+}
+
+impl AxisMap {
+    fn px(&self, value: f64) -> f64 {
+        self.base + (value - self.origin) * self.ppu
+    }
+}
+
+struct ScaleTick {
+    px: i32,
+    value: f64,
+    major: bool,
+}
+
+/// Smallest `{1, 2, 5} x 10^k` step whose pixel spacing is at least `SCALE_MIN_TICK_SPACING_PX`.
+/// Returns the step and its base-10 exponent.
+fn scale_step(pixels_per_unit: f64) -> (f64, i32) {
+    if !(pixels_per_unit.is_finite() && pixels_per_unit > 0.0) {
+        return (1.0, 0);
+    }
+    let target = SCALE_MIN_TICK_SPACING_PX / pixels_per_unit;
+    let k0 = (target.log10().floor() as i32).clamp(-30, 30);
+    for j in [k0 - 1, k0, k0 + 1] {
+        for m in [1.0f64, 2.0, 5.0] {
+            let step = m * 10f64.powi(j.clamp(-30, 30));
+            if step >= target {
+                return (step, j.clamp(-30, 30));
+            }
+        }
+    }
+    let exponent = (k0 + 2).clamp(-30, 30);
+    (10f64.powi(exponent), exponent)
+}
+
+fn scale_decimals(exponent: i32) -> usize {
+    if exponent < 0 {
+        (-exponent) as usize
+    } else {
+        0
+    }
+}
+
+fn scale_label(value: f64, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+        _ => text,
+    }
+}
+
+fn scale_ticks(axis: &AxisMap, step: f64, lo: i32, hi: i32, minor_ok: bool) -> Vec<ScaleTick> {
+    let mut out = Vec::new();
+    if !(axis.ppu.is_finite() && axis.ppu.abs() > 0.0) || !(step.is_finite() && step > 0.0) {
+        return out;
+    }
+    let v_a = axis.origin + (lo as f64 - axis.base) / axis.ppu;
+    let v_b = axis.origin + (hi as f64 - axis.base) / axis.ppu;
+    let (v_lo, v_hi) = if v_a <= v_b { (v_a, v_b) } else { (v_b, v_a) };
+    let (a, b) = (v_lo / step, v_hi / step);
+    if !a.is_finite() || !b.is_finite() || a.abs() > 1e12 || b.abs() > 1e12 {
+        return out;
+    }
+    let i_lo = a.ceil() as i64;
+    let i_hi = b.floor() as i64;
+    if i_hi < i_lo || i_hi - i_lo > 4096 {
+        return out;
+    }
+    let minor_step = step / SCALE_MINOR_DIVISIONS;
+    for i in i_lo..=i_hi {
+        let value = i as f64 * step;
+        let px = axis.px(value).round() as i32;
+        if px >= lo && px < hi {
+            out.push(ScaleTick {
+                px,
+                value,
+                major: true,
+            });
+        }
+        if !minor_ok {
+            continue;
+        }
+        for j in 1..5 {
+            let minor_value = value + j as f64 * minor_step;
+            let minor_px = axis.px(minor_value).round() as i32;
+            if minor_px >= lo && minor_px < hi {
+                out.push(ScaleTick {
+                    px: minor_px,
+                    value: minor_value,
+                    major: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+struct ScaleRuler {
+    vp: (i32, i32, i32, i32),
+    x_axis: AxisMap,
+    y_axis: AxisMap,
+}
+
+fn draw_scale_ruler(
+    fb: &mut Framebuffer,
+    vp: (i32, i32, i32, i32),
+    x_axis: &AxisMap,
+    y_axis: &AxisMap,
+) {
+    let (x0, y0, x1, y1) = vp;
+    if x1 - x0 < 64 || y1 - y0 < 64 {
+        return;
+    }
+    let (step, exponent) = scale_step(x_axis.ppu.abs());
+    let decimals = scale_decimals(exponent);
+    let minor_ok =
+        step / SCALE_MINOR_DIVISIONS * x_axis.ppu.abs() >= SCALE_MIN_MINOR_SPACING_PX;
+
+    // Bottom ruler: ticks anchored on the viewport bottom edge, labels above them.
+    for tick in scale_ticks(x_axis, step, x0, x1, minor_ok) {
+        let len = if tick.major {
+            SCALE_MAJOR_TICK_PX
+        } else {
+            SCALE_MINOR_TICK_PX
+        };
+        for dy in 0..len {
+            fb.set_px(tick.px, y1 - 1 - dy, SCALE_TICK[0], SCALE_TICK[1], SCALE_TICK[2]);
+        }
+        if tick.major {
+            let text = scale_label(tick.value, decimals);
+            let width = text.len() as i32 * 8 - 2;
+            let lx = tick.px - width / 2;
+            let ly = y1 - SCALE_MAJOR_TICK_PX - 3 - 10;
+            if lx >= x0 + 48 && lx + width < x1 && ly >= y0 {
+                fb.draw_label(lx, ly, &text);
+            }
+        }
+    }
+
+    // Left ruler: ticks anchored on the viewport left edge, labels to their right.
+    for tick in scale_ticks(y_axis, step, y0, y1, minor_ok) {
+        let len = if tick.major {
+            SCALE_MAJOR_TICK_PX
+        } else {
+            SCALE_MINOR_TICK_PX
+        };
+        for dx in 0..len {
+            fb.set_px(x0 + dx, tick.px, SCALE_TICK[0], SCALE_TICK[1], SCALE_TICK[2]);
+        }
+        if tick.major {
+            let text = scale_label(tick.value, decimals);
+            let width = text.len() as i32 * 8 - 2;
+            let lx = x0 + SCALE_MAJOR_TICK_PX + 3;
+            let ly = tick.px - 5;
+            if lx + width < x1 && ly >= y0 + 20 && ly + 10 < y1 - 24 {
+                fb.draw_label(lx, ly, &text);
+            }
+        }
+    }
+}
+
+fn render_framebuffer(
+    mesh: &PolyMesh,
+    width: usize,
+    height: usize,
+    views: &[ViewSpec<'_>],
+    draw_crosshairs: bool,
+    frame: Option<&Frame>,
+) -> Result<Vec<u8>, String> {
+    render_framebuffer_mode(
+        mesh,
+        width,
+        height,
+        views,
+        draw_crosshairs,
+        frame,
+        RenderMode::Default,
+        false,
+    )
+}
+
+/// `section_applied` marks a caller that already cut `mesh` for the single explicit camera view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal renderer threading mode, section state, and frame through one entry point"
+)]
+fn render_framebuffer_mode(
+    mesh: &PolyMesh,
+    width: usize,
+    height: usize,
+    views: &[ViewSpec<'_>],
+    draw_crosshairs: bool,
+    frame: Option<&Frame>,
+    mode: RenderMode,
+    section_applied: bool,
+) -> Result<Vec<u8>, String> {
+    if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
+        return Err("cannot render empty mesh".into());
+    }
+    if mode == RenderMode::Scale && frame.is_some_and(|f| f.perspective) {
+        return Err(SCALE_PERSPECTIVE_ERR.into());
+    }
+
+    let cut_per_view = mode == RenderMode::Section && !section_applied;
+    // Section cuts are view-dependent, so only the shared modes prepare once.
+    let shared = if cut_per_view {
+        None
+    } else {
+        Some(prepare_for_mode(mesh, mode))
+    };
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
         fb.reset(width, height);
 
+        // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
+        let mut proj_verts: Vec<[f32; 3]> = Vec::new();
+        let mut rulers: Vec<ScaleRuler> = Vec::new();
+
         for (label, cam, vp) in views {
-            let ssao_vp = if let Some(frame) = frame {
-                for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
+            let cut = if cut_per_view {
+                Some(section_cut(mesh, cam)?)
+            } else {
+                None
+            };
+            let view_mesh: &PolyMesh = cut.as_ref().unwrap_or(mesh);
+            let owned_prepared;
+            let prepared: &PreparedMesh = match &shared {
+                Some(p) => p,
+                None => {
+                    owned_prepared = prepare_for_mode(view_mesh, mode);
+                    &owned_prepared
+                }
+            };
+            proj_verts.clear();
+            proj_verts.resize(view_mesh.verts.len(), [0.0; 3]);
+
+            let (ssao_vp, x_axis, y_axis) = if let Some(frame) = frame {
+                for (dst, &p) in proj_verts.iter_mut().zip(&view_mesh.verts) {
                     let [x, y, d] = frame.project(p);
                     *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
                 }
-                *vp
+                let (x_axis, y_axis) = if mode == RenderMode::Scale {
+                    let [fx, fy, _] = frame.project(frame.eye);
+                    let ppu = frame.pixels_per_unit().unwrap_or(0.0);
+                    (
+                        AxisMap {
+                            base: fx,
+                            origin: frame.eye.dot(frame.axes.right),
+                            ppu,
+                        },
+                        AxisMap {
+                            base: fy,
+                            origin: frame.eye.dot(frame.axes.up),
+                            ppu: -ppu,
+                        },
+                    )
+                } else {
+                    (AxisMap { base: 0.0, origin: 0.0, ppu: 0.0 }, AxisMap { base: 0.0, origin: 0.0, ppu: 0.0 })
+                };
+                (*vp, x_axis, y_axis)
             } else {
                 let vpw = (vp.2 - vp.0) as f64;
                 let vph = (vp.3 - vp.1) as f64;
-                let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
+                let (u_min, u_max, v_min, v_max, d_min, d_max) =
+                    project_view_bounds(&view_mesh.verts, cam);
                 let u_mid = 0.5 * (u_min + u_max);
                 let v_mid = 0.5 * (v_min + v_max);
                 let u_span = (u_max - u_min).max(1e-4);
@@ -1099,7 +1478,7 @@ fn render_framebuffer(
                 let cx = vp.0 as f64 + 0.5 * vpw;
                 let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
 
-                for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
+                for (dst, &p) in proj_verts.iter_mut().zip(&view_mesh.verts) {
                     let sx = cx + (p.dot(cam.right) - u_mid) * scale;
                     let sy = cy - (p.dot(cam.up) - v_mid) * scale;
                     let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
@@ -1110,20 +1489,35 @@ fn render_framebuffer(
                 let half_u = 0.5 * (u_max - u_min) * scale;
                 let half_v = 0.5 * (v_max - v_min) * scale;
                 (
-                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                    (
+                        ((cx - half_u).floor() as i32 - 2).max(vp.0),
+                        ((cy - half_v).floor() as i32 - 2).max(vp.1),
+                        ((cx + half_u).ceil() as i32 + 2).min(vp.2),
+                        ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                    ),
+                    AxisMap {
+                        base: cx,
+                        origin: u_mid,
+                        ppu: scale,
+                    },
+                    AxisMap {
+                        base: cy,
+                        origin: v_mid,
+                        ppu: -scale,
+                    },
                 )
             };
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
             let mut translucent_indices: Vec<(f32, usize, bool)> = Vec::new();
-            for (ti, t) in tris.iter().enumerate() {
+            let mut rasterized_tris = 0usize;
+            for (ti, t) in prepared.tris.iter().enumerate() {
                 // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
                 let view_dir = match frame {
-                    Some(f) if f.perspective => (mesh.verts[t.verts[0]] - f.eye).normalized(),
+                    Some(f) if f.perspective => {
+                        (view_mesh.verts[t.verts[0]] - f.eye).normalized()
+                    }
                     _ => cam.fwd,
                 };
                 let back_facing = t.face_n.dot(view_dir) > 0.05;
@@ -1133,11 +1527,15 @@ fn render_framebuffer(
                 let p0 = proj_verts[t.verts[0]];
                 let p1 = proj_verts[t.verts[1]];
                 let p2 = proj_verts[t.verts[2]];
+                if !projected_triangle_in_view(p0, p1, p2, *vp) {
+                    continue;
+                }
                 if t.alpha < 0.995 {
                     let avg_z = (p0[2] + p1[2] + p2[2]) * (1.0 / 3.0);
                     translucent_indices.push((avg_z, ti, back_facing));
                     continue;
                 }
+                rasterized_tris += 1;
                 let flip = if back_facing { -1.0 } else { 1.0 };
                 if t.is_smooth {
                     let shade = |nv: Vec3| -> [f32; 3] {
@@ -1176,21 +1574,38 @@ fn render_framebuffer(
                 }
             }
 
-            // Crisp dark feature edges on opaque geometry
-            for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
+            if mode == RenderMode::Wire {
+                // Density-gated hidden-line overlay (clay shading already applied in prepare).
+                let covered = count_covered(&fb, *vp);
+                if wire_overlay_enabled(rasterized_tris, covered) {
+                    for &(a, b) in &prepared.feature_edges {
+                        let pa = proj_verts[a];
+                        let pb = proj_verts[b];
+                        let dx = (pb[0] - pa[0]) as f64;
+                        let dy = (pb[1] - pa[1]) as f64;
+                        if (dx * dx + dy * dy).sqrt() < WIRE_MIN_EDGE_PIXELS {
+                            continue;
+                        }
+                        fb.draw_line_z(pa, pb, WIRE_EDGE, *vp);
+                    }
+                }
+            } else {
+                // Crisp dark feature edges on opaque geometry
+                for &(a, b) in &prepared.feature_edges {
+                    fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
+                }
             }
 
             // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
             apply_ssao_and_silhouettes(&mut fb, ssao_vp);
 
             // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
-            if !translucent_indices.is_empty() {
+            if !translucent_indices.is_empty() && prepared.translucent.iter().any(|&t| t) {
                 translucent_indices.sort_unstable_by(|a, b| {
                     b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
                 });
                 for &(_, ti, back_facing) in &translucent_indices {
-                    let t = &tris[ti];
+                    let t = &prepared.tris[ti];
                     let flip = if back_facing { -1.0 } else { 1.0 };
                     let p0 = proj_verts[t.verts[0]];
                     let p1 = proj_verts[t.verts[1]];
@@ -1218,6 +1633,14 @@ fn render_framebuffer(
             }
 
             fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+
+            if mode == RenderMode::Scale {
+                rulers.push(ScaleRuler {
+                    vp: *vp,
+                    x_axis,
+                    y_axis,
+                });
+            }
         }
 
         if draw_crosshairs {
@@ -1227,6 +1650,9 @@ fn render_framebuffer(
             for y in 0..height as i32 {
                 fb.set_px((width / 2) as i32, y, 196, 204, 218);
             }
+        }
+        for ruler in rulers {
+            draw_scale_ruler(&mut fb, ruler.vp, &ruler.x_axis, &ruler.y_axis);
         }
 
         Ok(encode_png_rgb(width as u32, height as u32, &fb.rgb))
@@ -1316,6 +1742,113 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
+}
+
+/// Named-view camera specs plus the quad crosshair flag, mirroring [`render_view_png_bytes`].
+fn view_specs_for(view: &str, size: usize) -> Result<(Vec<ViewSpec<'static>>, bool), String> {
+    let half = size / 2;
+    let vp = (0, 0, size as i32, size as i32);
+    let front = OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+    let back = OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z);
+    let right = OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
+    let left = OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z);
+    let top = OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+    let iso = OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z);
+    Ok(match view.to_ascii_lowercase().as_str() {
+        "quad" | "all" => (
+            vec![
+                ("F", front, (0, 0, half as i32, half as i32)),
+                ("R", right, (half as i32, 0, size as i32, half as i32)),
+                ("T", top, (0, half as i32, half as i32, size as i32)),
+                ("ISO", iso, (half as i32, half as i32, size as i32, size as i32)),
+            ],
+            true,
+        ),
+        "front" | "f" => (vec![("FRONT", front, vp)], false),
+        "back" | "b" => (vec![("BACK", back, vp)], false),
+        "right" | "r" => (vec![("RIGHT", right, vp)], false),
+        "left" | "l" => (vec![("LEFT", left, vp)], false),
+        "top" | "t" => (vec![("TOP", top, vp)], false),
+        "iso" | "hero" => (vec![("ISO", iso, vp)], false),
+        other => {
+            return Err(format!(
+                "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
+            ))
+        }
+    })
+}
+
+/// Render a named view with an explicit [`RenderMode`].
+///
+/// `RenderMode::Default` delegates straight to [`render_view_png_bytes`], so default output
+/// stays byte-identical and never routes through the mode styling code.
+pub fn render_view_png_bytes_with_mode(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    mode: RenderMode,
+) -> Result<Vec<u8>, String> {
+    if mode == RenderMode::Default {
+        return render_view_png_bytes(mesh, size, view);
+    }
+    let size = size.clamp(128, 2048);
+    let (views, draw_crosshairs) = view_specs_for(view, size)?;
+    render_framebuffer_mode(mesh, size, size, &views, draw_crosshairs, None, mode, false)
+}
+
+/// Render a named view with an explicit [`RenderMode`] to a PNG file.
+pub fn render_view_png_with_mode(
+    mesh: &PolyMesh,
+    path: &Path,
+    size: usize,
+    view: &str,
+    mode: RenderMode,
+) -> Result<(), String> {
+    if mode == RenderMode::Default {
+        return render_view_png(mesh, path, size, view);
+    }
+    let bytes = render_view_png_bytes_with_mode(mesh, size, view, mode)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+/// Render one explicitly framed camera view with an explicit [`RenderMode`].
+///
+/// `RenderMode::Default` delegates straight to [`render_camera_png_bytes`]. Section mode cuts
+/// on the camera frame's forward axis at the original mesh's depth midpoint, keeping the far
+/// half so the planar cap faces the camera.
+pub fn render_camera_png_bytes_with_mode(
+    mesh: &PolyMesh,
+    camera: &Camera,
+    mode: RenderMode,
+) -> Result<Vec<u8>, String> {
+    if mode == RenderMode::Default {
+        return render_camera_png_bytes(mesh, camera);
+    }
+    let frame = Frame::new(camera, mesh)?;
+    if mode == RenderMode::Scale && frame.perspective {
+        return Err(SCALE_PERSPECTIVE_ERR.into());
+    }
+    let cut = if mode == RenderMode::Section {
+        Some(section_cut(mesh, &frame.axes)?)
+    } else {
+        None
+    };
+    let view_mesh = cut.as_ref().unwrap_or(mesh);
+    let clipped = frame.clip(view_mesh);
+    let vp = (0, 0, camera.width as i32, camera.height as i32);
+    render_framebuffer_mode(
+        clipped.as_ref().unwrap_or(view_mesh),
+        camera.width,
+        camera.height,
+        &[("", frame.axes, vp)],
+        false,
+        Some(&frame),
+        mode,
+        true,
+    )
 }
 
 /// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
@@ -2129,5 +2662,570 @@ mod camera_tests {
             }
         }
         assert_eq!(fb_simd.rgb, fb_scalar.rgb);
+    }
+}
+
+#[cfg(test)]
+mod render_mode_tests {
+    use super::*;
+    use crate::mesh::Material;
+    use crate::primitives::{make_box, make_sphere};
+
+    /// Closed hollow shell: outer box plus an inward-wound cavity box, so a section cut exposes
+    /// both the planar cap ring and the interior cavity walls.
+    fn hollow_box(outer: f64, inner: f64, op_id: u32) -> PolyMesh {
+        let mut shell = make_box(outer, outer, outer, op_id);
+        let mut cavity = make_box(inner, inner, inner, op_id);
+        for f in &mut cavity.faces {
+            f.verts.reverse();
+        }
+        shell.append_mesh(&cavity);
+        shell
+    }
+
+    fn view_cam(view: &str) -> OrthoCam {
+        match view {
+            "front" => OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z),
+            "top" => OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y),
+            _ => OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
+        }
+    }
+
+    fn ortho_camera() -> Camera {
+        Camera {
+            eye: [0.0, -6.0, 0.0],
+            target: [0.0; 3],
+            up: [0.0, 0.0, 1.0],
+            width: 128,
+            height: 128,
+            ortho_height: Some(4.0),
+            fov_y_degrees: None,
+        }
+    }
+
+    fn depth_at(x: usize, y: usize) -> f32 {
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.zbuf[y * fb.w + x]
+        })
+    }
+
+    fn center_depth() -> f32 {
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.zbuf[(fb.h / 2) * fb.w + fb.w / 2]
+        })
+    }
+
+    fn covered_pixels() -> usize {
+        RENDER_POOL.with(|pool| pool.borrow().zbuf.iter().filter(|&&z| z < 2.0).count())
+    }
+
+    /// Hidden-line overlay / silhouette pixels are blue-tinted and darker than clay shading.
+    /// View labels are excluded using the viewports the render actually used.
+    fn overlay_pixels(view: &str, size: usize) -> usize {
+        let labels: Vec<(i32, i32, i32, i32)> = match view_specs_for(view, size) {
+            Ok((specs, _)) => specs
+                .iter()
+                .map(|(label, _, vp)| {
+                    let width = label.len() as i32 * 8 - 2;
+                    (vp.0 + 8, vp.1 + 8, vp.0 + 8 + width, vp.1 + 18)
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.rgb
+                .chunks_exact(3)
+                .enumerate()
+                .filter(|(index, p)| {
+                    let x = (index % fb.w) as i32;
+                    let y = (index / fb.w) as i32;
+                    let in_label = labels
+                        .iter()
+                        .any(|&(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1);
+                    !in_label && p[0] < 160 && p[2] as i32 > p[0] as i32 + 6
+                })
+                .count()
+        })
+    }
+
+    /// Blue-tinted pixels whose whole 7x7 neighbourhood is covered. The SSAO silhouette pass
+    /// only tints depth discontinuities and its cavity branch darkens multiplicatively (keeping
+    /// clay's `R >= B`), so any blue-tinted pixel found here came from `draw_line_z`.
+    fn interior_overlay_pixels() -> usize {
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let mut count = 0usize;
+            for y in 3..fb.h.saturating_sub(3) {
+                for x in 3..fb.w.saturating_sub(3) {
+                    let mut covered = true;
+                    'scan: for dy in 0..7 {
+                        for dx in 0..7 {
+                            if fb.zbuf[(y + dy - 3) * fb.w + (x + dx - 3)] >= 2.0 {
+                                covered = false;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    if !covered {
+                        continue;
+                    }
+                    let i = (y * fb.w + x) * 3;
+                    let (r, b) = (fb.rgb[i] as i32, fb.rgb[i + 2] as i32);
+                    if r < 160 && b > r + 6 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        })
+    }
+
+    /// Dense fixture with many genuinely sharp edges, so the hidden-line density gate is what
+    /// keeps the render readable (a smooth sphere has almost no feature edges to suppress).
+    fn dense_creased_grid(n: usize, size: f64) -> PolyMesh {
+        let mut mesh = PolyMesh::new();
+        let cell = size / n as f64;
+        for i in 0..n {
+            for j in 0..n {
+                let mut b = make_box(cell * 1.02, cell * 1.02, cell * 1.02, 0);
+                for p in &mut b.verts {
+                    p.x += (i as f64 + 0.5) * cell - size * 0.5;
+                    p.z += (j as f64 + 0.5) * cell - size * 0.5;
+                }
+                mesh.append_mesh(&b);
+            }
+        }
+        mesh
+    }
+
+    fn glyph_pixels(text: &str) -> usize {
+        RENDER_POOL.with(|pool| {
+            let mut fb = pool.borrow_mut();
+            fb.reset(64, 16);
+            fb.draw_label(0, 0, text);
+            fb.rgb
+                .chunks_exact(3)
+                .filter(|p| p[0] == 70 && p[1] == 82 && p[2] == 102)
+                .count()
+        })
+    }
+
+    // ---------------------------------------------------------------- Task 1
+
+    #[test]
+    fn default_mode_is_byte_identical() {
+        let mesh = make_box(2.0, 1.0, 0.5, 1);
+        for view in ["front", "iso", "quad"] {
+            let old = render_view_png_bytes(&mesh, 256, view).unwrap();
+            let new = render_view_png_bytes_with_mode(&mesh, 256, view, RenderMode::Default).unwrap();
+            assert_eq!(old, new, "{view}");
+        }
+    }
+
+    #[test]
+    fn default_camera_mode_is_byte_identical() {
+        let mesh = make_box(1.0, 1.0, 1.0, 0);
+        let camera = ortho_camera();
+        let old = render_camera_png_bytes(&mesh, &camera).unwrap();
+        let new = render_camera_png_bytes_with_mode(&mesh, &camera, RenderMode::Default).unwrap();
+        assert_eq!(old, new);
+    }
+
+    #[test]
+    fn render_mode_parse_accepts_only_critique_modes() {
+        assert_eq!(RenderMode::parse("section"), Ok(RenderMode::Section));
+        assert_eq!(RenderMode::parse("wire"), Ok(RenderMode::Wire));
+        assert_eq!(RenderMode::parse("scale"), Ok(RenderMode::Scale));
+        for bad in ["default", "Section", "clay", ""] {
+            assert_eq!(
+                RenderMode::parse(bad),
+                Err(format!(
+                    "unknown render mode '{bad}' (expected section|wire|scale)"
+                )),
+                "{bad}"
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------- Task 2
+
+    #[test]
+    fn section_cut_keeps_the_far_half_and_caps_it() {
+        let mesh = hollow_box(2.0, 1.2, 1);
+        for view in ["front", "top", "iso"] {
+            let cam = view_cam(view);
+            let (_, _, _, _, d_min, d_max) = project_view_bounds(&mesh.verts, &cam);
+            let d_mid = 0.5 * (d_min + d_max);
+            let cut = section_cut(&mesh, &cam).unwrap();
+            assert!(
+                cut.verts.iter().all(|&p| p.dot(cam.fwd) >= d_mid - 1e-9),
+                "{view}"
+            );
+            assert!(
+                cut.faces
+                    .iter()
+                    .any(|face| face.tags.iter().any(|tag| tag == "bisect_cap")),
+                "{view}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_cut_preserves_shading_settings() {
+        let mut mesh = make_box(2.0, 2.0, 2.0, 1);
+        mesh.smooth_angle_deg = None;
+        mesh.weighted_normals = false;
+        let cut = section_cut(&mesh, &view_cam("iso")).unwrap();
+        assert_eq!(cut.smooth_angle_deg, None);
+        assert!(!cut.weighted_normals);
+    }
+
+    #[test]
+    fn section_front_removes_the_near_wall_and_reveals_the_cavity() {
+        let mesh = hollow_box(2.0, 1.2, 1);
+        render_view_png_bytes(&mesh, 256, "front").unwrap();
+        let uncut = center_depth();
+        let uncut_covered = covered_pixels();
+        render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Section).unwrap();
+        let cut = center_depth();
+        let cut_covered = covered_pixels();
+        assert!(uncut < 0.05, "uncut center depth {uncut}");
+        assert!(cut > 0.5, "sectioned center depth {cut}");
+        assert!(cut_covered > 0);
+        assert!(
+            cut_covered as f64 > 0.9 * uncut_covered as f64,
+            "far half lost coverage: {cut_covered} vs {uncut_covered}"
+        );
+    }
+
+    #[test]
+    fn section_cap_is_the_nearest_surface() {
+        let mesh = hollow_box(2.0, 1.2, 1);
+        render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Section).unwrap();
+        let cap_pixels = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.zbuf.iter().filter(|&&z| z < 0.05).count()
+        });
+        assert!(cap_pixels > 1000, "cap pixels {cap_pixels}");
+        assert!(center_depth() > 0.5, "center must stay inside the cap hole");
+    }
+
+    #[test]
+    fn section_cuts_each_quad_view_separately() {
+        let mesh = hollow_box(2.0, 1.2, 1);
+        let default = render_view_png_bytes(&mesh, 256, "quad").unwrap();
+        let section =
+            render_view_png_bytes_with_mode(&mesh, 256, "quad", RenderMode::Section).unwrap();
+        assert_ne!(default, section);
+        let half = 128usize;
+        let front_center = depth_at(half / 2, half / 2 + 11);
+        assert!(front_center > 0.5, "front quadrant depth {front_center}");
+        let iso_center = depth_at(half + half / 2, half + half / 2 + 11);
+        assert!(iso_center < 2.0, "iso quadrant must be covered");
+    }
+
+    #[test]
+    fn section_camera_cuts_from_the_frame_axes() {
+        let mesh = hollow_box(2.0, 1.2, 1);
+        let camera = ortho_camera();
+        render_camera_png_bytes_with_mode(&mesh, &camera, RenderMode::Section).unwrap();
+        let z = center_depth();
+        assert!(z > 0.5 && z < 2.0, "camera section center depth {z}");
+    }
+
+    // ---------------------------------------------------------------- Task 3
+
+    #[test]
+    fn wire_density_policy_is_deterministic() {
+        assert!(wire_overlay_enabled(12, 20_000));
+        assert!(wire_overlay_enabled(1, 100));
+        assert!(!wire_overlay_enabled(6_144, 20_000));
+        assert!(!wire_overlay_enabled(1_001, 20_000));
+    }
+
+    #[test]
+    fn wire_low_poly_draws_the_overlay() {
+        let mesh = make_box(2.0, 1.0, 0.5, 1);
+        render_view_png_bytes_with_mode(&mesh, 256, "iso", RenderMode::Wire).unwrap();
+        let overlay = overlay_pixels("iso", 256);
+        assert!(overlay > 200, "wire overlay pixels {overlay}");
+        // Interior creases can only be tinted by the hidden-line edge primitive.
+        let interior = interior_overlay_pixels();
+        assert!(interior > 50, "interior wire overlay pixels {interior}");
+    }
+
+    #[test]
+    fn overlay_pixels_excludes_every_quad_view_label() {
+        let mesh = make_box(2.0, 1.0, 0.5, 1);
+        render_view_png_bytes_with_mode(&mesh, 512, "quad", RenderMode::Wire).unwrap();
+        let (specs, _) = view_specs_for("quad", 512).unwrap();
+        // Every view label matches the overlay colour predicate, so the helper must exclude all
+        // four label rects — not just the top-left one.
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            for (label, _, vp) in &specs {
+                let width = label.len() as i32 * 8 - 2;
+                let mut counted = 0usize;
+                for y in vp.1 + 8..vp.1 + 18 {
+                    for x in vp.0 + 8..vp.0 + 8 + width {
+                        let i = (y as usize * fb.w + x as usize) * 3;
+                        let (r, b) = (fb.rgb[i] as i32, fb.rgb[i + 2] as i32);
+                        if r < 160 && b > r + 6 {
+                            counted += 1;
+                        }
+                    }
+                }
+                assert!(counted > 0, "{label}: label rect must contain predicate-matching pixels");
+            }
+        });
+        assert!(overlay_pixels("quad", 512) > 200, "quad wire overlay pixels");
+    }
+
+    #[test]
+    fn wire_dense_mesh_keeps_the_overlay_bounded() {
+        let sphere = make_sphere(1.0, 64, 48, 3);
+        render_view_png_bytes_with_mode(&sphere, 256, "front", RenderMode::Wire).unwrap();
+        let total = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.w * fb.h
+        });
+        let fraction = overlay_pixels("front", 256) as f64 / total as f64;
+        assert!(fraction < 0.08, "dense sphere overlay fraction {fraction}");
+
+        let grid = dense_creased_grid(20, 2.0);
+        let triangles = prepare_mesh(&grid).tris.len();
+        render_view_png_bytes_with_mode(&grid, 256, "front", RenderMode::Wire).unwrap();
+        let covered = covered_pixels();
+        assert!(
+            !wire_overlay_enabled(triangles, covered),
+            "fixture must trip the density gate ({triangles} tris / {covered} px)"
+        );
+        let grid_fraction = overlay_pixels("front", 256) as f64 / total as f64;
+        assert!(grid_fraction < 0.08, "dense grid overlay fraction {grid_fraction}");
+        assert_eq!(interior_overlay_pixels(), 0, "dense grid drew interior edges");
+    }
+
+    #[test]
+    fn wire_uses_opaque_clay_shading() {
+        let mut mesh = make_box(2.0, 1.0, 0.5, 1);
+        mesh.materials.push(Material {
+            name: "red".into(),
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..Material::default()
+        });
+        for f in &mut mesh.faces {
+            f.mat_id = 0;
+        }
+        render_view_png_bytes(&mesh, 256, "front").unwrap();
+        let default_spread = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.rgb
+                .chunks_exact(3)
+                .map(|p| p[0] as i32 - p[2] as i32)
+                .max()
+                .unwrap_or(0)
+        });
+        render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Wire).unwrap();
+        let wire_spread = RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            fb.rgb
+                .chunks_exact(3)
+                .filter(|p| p[0] < 250)
+                .map(|p| p[0] as i32 - p[2] as i32)
+                .max()
+                .unwrap_or(0)
+        });
+        assert!(default_spread > 60, "default red spread {default_spread}");
+        assert!(wire_spread < 40, "wire clay spread {wire_spread}");
+    }
+
+    #[test]
+    fn wire_render_is_deterministic() {
+        let mesh = make_sphere(1.0, 32, 24, 3);
+        let a = render_view_png_bytes_with_mode(&mesh, 256, "iso", RenderMode::Wire).unwrap();
+        let b = render_view_png_bytes_with_mode(&mesh, 256, "iso", RenderMode::Wire).unwrap();
+        assert_eq!(a, b);
+    }
+
+    // ---------------------------------------------------------------- Task 4
+
+    #[test]
+    fn draw_label_glyphs_cover_digits_and_signs() {
+        for (ch, expected) in [
+            (b'0', 48usize),
+            (b'1', 32),
+            (b'2', 44),
+            (b'3', 44),
+            (b'4', 36),
+            (b'5', 44),
+            (b'6', 48),
+            (b'7', 28),
+            (b'8', 52),
+            (b'9', 48),
+            (b'-', 12),
+            (b'.', 4),
+        ] {
+            let text = (ch as char).to_string();
+            assert_eq!(glyph_pixels(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn draw_label_letters_are_unchanged() {
+        for (ch, expected) in [
+            (b'A', 40usize),
+            (b'F', 32),
+            (b'R', 40),
+            (b'O', 48),
+            (b'N', 48),
+            (b'T', 28),
+        ] {
+            let text = (ch as char).to_string();
+            assert_eq!(glyph_pixels(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn scale_step_picks_the_smallest_step_spanning_48_pixels() {
+        assert_eq!(scale_step(100.0).0, 0.5);
+        assert_eq!(scale_step(48.0).0, 1.0);
+        assert_eq!(scale_step(24.0).0, 2.0);
+        assert_eq!(scale_step(10.0).0, 5.0);
+        assert_eq!(scale_step(1.0).0, 50.0);
+        assert_eq!(scale_step(0.001).0, 50_000.0);
+        assert_eq!(scale_step(100.0).1, -1);
+        assert_eq!(scale_step(1.0).1, 1);
+    }
+
+    #[test]
+    fn scale_quad_rulers_are_drawn_after_crosshairs() {
+        let mesh = make_box(4.0, 2.0, 2.0, 1);
+        render_view_png_bytes_with_mode(&mesh, 512, "quad", RenderMode::Scale).unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let is_tick = |i: usize| {
+                fb.rgb[i] == SCALE_TICK[0]
+                    && fb.rgb[i + 1] == SCALE_TICK[1]
+                    && fb.rgb[i + 2] == SCALE_TICK[2]
+            };
+            let seam_row = (fb.h / 2) * fb.w;
+            let seam_col = fb.w / 2;
+            let row_ticks = (0..fb.w).filter(|&x| is_tick((seam_row + x) * 3)).count();
+            let col_ticks = (0..fb.h).filter(|&y| is_tick((y * fb.w + seam_col) * 3)).count();
+            assert!(
+                col_ticks > 0,
+                "rulers must survive the vertical quad crosshair: row={row_ticks} col={col_ticks}"
+            );
+        });
+    }
+
+    #[test]
+    fn scale_labels_leave_the_axis_corner_clear() {
+        let mesh = make_box(4.0, 2.0, 2.0, 1);
+        render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Scale).unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let mut labels = 0usize;
+            for y in fb.h.saturating_sub(24)..fb.h {
+                for x in 0..48usize {
+                    let i = (y * fb.w + x) * 3;
+                    if fb.rgb[i] == 70 && fb.rgb[i + 1] == 82 && fb.rgb[i + 2] == 102 {
+                        labels += 1;
+                    }
+                }
+            }
+            assert_eq!(labels, 0, "bottom and left ruler labels overlap at the axis corner");
+        });
+    }
+
+    #[test]
+    fn scale_ticks_map_known_model_coordinates_to_pixels() {
+        let axis = AxisMap {
+            base: 128.0,
+            origin: 0.0,
+            ppu: 50.0,
+        };
+        let (step, _) = scale_step(axis.ppu);
+        let ticks = scale_ticks(&axis, step, 0, 256, false);
+        let pixels: Vec<_> = ticks.iter().map(|tick| tick.px).collect();
+        assert_eq!(pixels, vec![28, 78, 128, 178, 228]);
+        assert_eq!(ticks[2].value, 0.0);
+    }
+
+    #[test]
+    fn scale_rejects_perspective_cameras() {
+        let mesh = make_box(1.0, 1.0, 1.0, 0);
+        let mut camera = ortho_camera();
+        camera.ortho_height = None;
+        camera.fov_y_degrees = Some(60.0);
+        let err = render_camera_png_bytes_with_mode(&mesh, &camera, RenderMode::Scale).unwrap_err();
+        assert_eq!(
+            err,
+            "render mode 'scale' requires an orthographic camera (ortho_height)"
+        );
+    }
+
+    #[test]
+    fn scale_ruler_ticks_land_on_the_documented_formula() {
+        let mesh = make_box(4.0, 2.0, 2.0, 1);
+        let size = 256usize;
+        let cam = view_cam("front");
+        let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(&mesh.verts, &cam);
+        let vpw = size as f64;
+        let vph = size as f64;
+        let u_span = (u_max - u_min).max(1e-4);
+        let v_span = (v_max - v_min).max(1e-4);
+        let label_pad = 22.0f64.min(vph * 0.12);
+        let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+        let cx = 0.5 * vpw;
+        let u_mid = 0.5 * (u_min + u_max);
+        let (step, _) = scale_step(scale);
+
+        render_view_png_bytes_with_mode(&mesh, size, "front", RenderMode::Scale).unwrap();
+        RENDER_POOL.with(|pool| {
+            let fb = pool.borrow();
+            let row = fb.h - 1;
+            let is_tick = |x: i32| -> bool {
+                if x < 0 || x >= fb.w as i32 {
+                    return false;
+                }
+                let i = (row * fb.w + x as usize) * 3;
+                fb.rgb[i] == SCALE_TICK[0] && fb.rgb[i + 1] == SCALE_TICK[1] && fb.rgb[i + 2] == SCALE_TICK[2]
+            };
+            let v_lo = u_mid + (0.0 - cx) / scale;
+            let v_hi = u_mid + (fb.w as f64 - cx) / scale;
+            let mut i = (v_lo / step).ceil() as i64;
+            let mut checked = 0usize;
+            let mut prev: Option<i32> = None;
+            while (i as f64) * step <= v_hi {
+                let x = (cx + (i as f64 * step - u_mid) * scale).round() as i32;
+                if x >= 0 && x < fb.w as i32 {
+                    assert!(
+                        (x - 1..=x + 1).any(is_tick),
+                        "missing major tick at x={x} (value {})",
+                        i as f64 * step
+                    );
+                    if let Some(p) = prev {
+                        let mid = (p + x) / 2;
+                        assert!(!is_tick(mid), "unexpected tick at midpoint x={mid}");
+                    }
+                    prev = Some(x);
+                    checked += 1;
+                }
+                i += 1;
+            }
+            assert!(checked >= 2, "only {checked} major ticks in view");
+        });
+    }
+
+    #[test]
+    fn scale_render_is_deterministic() {
+        let mesh = make_box(4.0, 2.0, 2.0, 1);
+        let a = render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Scale).unwrap();
+        let b = render_view_png_bytes_with_mode(&mesh, 256, "front", RenderMode::Scale).unwrap();
+        assert_eq!(a, b);
     }
 }

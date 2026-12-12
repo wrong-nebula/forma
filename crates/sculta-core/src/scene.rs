@@ -557,6 +557,31 @@ impl Scene {
         crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
     }
 
+    pub fn render_preview_view_with_mode(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        size: usize,
+        view: &str,
+        mode: crate::render::RenderMode,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::render_view_png_with_mode(&mesh, path, size, view, mode)
+            .map_err(SceneError::OpFailed)
+    }
+
+    pub fn render_preview_scene_view_with_mode(
+        &self,
+        path: &Path,
+        size: usize,
+        view: &str,
+        mode: crate::render::RenderMode,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::render_view_png_with_mode(&mesh, path, size, view, mode)
+            .map_err(SceneError::OpFailed)
+    }
+
     /// Render a named view (`quad|front|back|right|left|top|iso`) of a single part (or last modified part) to PNG bytes.
     pub fn render_preview_view_bytes(
         &self,

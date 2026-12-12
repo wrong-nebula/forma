@@ -35,6 +35,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
 | `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
+| `--mode <section\|wire\|scale>` | None | Yes | No | Native PNG critique mode. `section` cuts at the view bounding-box mid-plane, `wire` renders clay plus hidden-line edges with a density guard, and `scale` draws an orthographic ruler with model-unit labels. |
 | `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
 
@@ -42,7 +43,12 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 
 ### `render`
 
-- Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
+- Native: `sculta render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] [--mode section|wire|scale] --out preview.png [file|-]`
+- Native `sculta eval --render preview.png --mode section|wire|scale` uses the same modes.
+- `section` cuts each selected view at its bounding-box mid-plane and renders the capped far half.
+- `wire` uses clay shading plus Z-buffer hidden-line edges and suppresses overlays that would obscure dense meshes.
+- `scale` requires an orthographic view or camera and labels ruler ticks in model units. Tick values are offsets along the view's own axes (zero at the view centre for named views, at the camera eye for `--camera`), not absolute model coordinates.
+- Modes apply only to PNG output; `--draw`, MCP, WASM, and server surfaces are unchanged.
 - Native explicit camera: `sculta render --camera frame.json --out preview.png scene.sculta`.
   One file describes one frame, e.g.
   `{"eye":[3,-4,2],"target":[0,0,0],"up":[0,0,1],"width":800,"height":600,"ortho_height":4}`.
@@ -85,6 +91,7 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | In-script `units("mm")` declaration | Yes | Yes | Portable across every runtime surface. |
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
+| CLI `--mode section\|wire\|scale` PNG critique modes | Yes | No | Native CLI only; MCP, WASM, and server APIs remain unchanged. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
 | `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
 | Built-in `mcp` subcommand | Separate binary (`sculta-mcp`) | Yes (`sculta mcp`) | Native builds separate `sculta` and `sculta-mcp` binaries. |
