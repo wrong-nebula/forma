@@ -368,6 +368,43 @@ fn rand_is_reserved_and_checks_its_arguments_like_its_neighbours() {
 }
 
 #[test]
+fn string_plus_joins_strings_and_numbers() {
+    // The #445 palette macro: a distinct material name per colour, built inline.
+    let s = run(
+        r#"def book(c, n) = box(1, 1, 1) | mat("book_" + n, color=c)
+b1 = book((1, 0, 0), "red")
+b2 = book((0, 0, 1), "blue") | move(2, 0, 0)"#,
+    )
+    .unwrap_or_else(|e| panic!("palette macro: {e}"));
+    let names = |part: &str| {
+        s.get_part(part)
+            .unwrap()
+            .materials
+            .iter()
+            .map(|m| m.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("b1"), ["book_red"]);
+    assert_eq!(names("b2"), ["book_blue"]);
+    // Numbers join without a trailing .0, so loop-built names read tile_0, tile_1.
+    let s = run(r#"t0 = box(1, 1, 1) | mat("tile_" + 0, color=(1, 0, 0))
+t1 = box(1, 1, 1) | mat("tile_" + 1.5, color=(0, 1, 0)) | move(2, 0, 0)"#)
+    .unwrap_or_else(|e| panic!("number joins: {e}"));
+    assert_eq!(s.get_part("t0").unwrap().materials[0].name, "tile_0");
+    assert_eq!(s.get_part("t1").unwrap().materials[0].name, "tile_1.5");
+    // `-` never joins, and a mesh operand still reports the numeric error.
+    assert_eq!(
+        err(r#"v = "a" - "b""#),
+        "line 1: arithmetic: expected number"
+    );
+    assert_eq!(
+        err(r#"v = "a" + box(1, 1, 1)"#),
+        "line 1: arithmetic: expected number"
+    );
+    assert_num("1 + 2", 3.0);
+}
+
+#[test]
 fn the_grammar_accepts_percent_and_the_new_calls() {
     // `%` sits with `*` and `/`; the new functions are ordinary calls through the generic `call` rule.
     assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*"#));

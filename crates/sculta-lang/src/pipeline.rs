@@ -263,6 +263,23 @@ impl Val {
             _ => Err(format!("{ctx}: expected string")),
         }
     }
+    /// Display form for string `+` concatenation: strings as themselves and
+    /// numbers without a trailing `.0`, so `"tile_" + i` reads tile_0, tile_1.
+    /// Anything else (mesh, list, bool) has no text form and returns None,
+    /// leaving the numeric path to report its usual error.
+    fn concat_text(&self) -> Option<String> {
+        match self {
+            Val::Str(s) => Some(s.clone()),
+            Val::Num(n) if n.is_finite() => {
+                if *n == n.trunc() && n.abs() < 9.0e15 {
+                    Some(format!("{}", *n as i64))
+                } else {
+                    Some(format!("{n}"))
+                }
+            }
+            _ => None,
+        }
+    }
     fn as_vec3(&self, ctx: &str) -> Result<Vec3, String> {
         match self {
             Val::List(v) if v.len() == 3 => Ok(Vec3::new(
@@ -1541,6 +1558,14 @@ impl<'a> Parser<'a> {
             let op = self.bump();
             let rhs = self.parse_mul()?;
             let ctx = format!("line {line}: arithmetic");
+            // `"book_" + n` joins strings (and numbers) so a palette macro can
+            // mint a distinct material name per colour (#445). `-` never joins.
+            if op == Tok::Plus && (matches!(lhs, Val::Str(_)) || matches!(rhs, Val::Str(_))) {
+                if let (Some(a_text), Some(b_text)) = (lhs.concat_text(), rhs.concat_text()) {
+                    lhs = Val::Str(format!("{a_text}{b_text}"));
+                    continue;
+                }
+            }
             let a = lhs.as_num(&ctx)?;
             let b = rhs.as_num(&ctx)?;
             let r = if op == Tok::Plus { a + b } else { a - b };
