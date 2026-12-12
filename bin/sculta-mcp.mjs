@@ -8,7 +8,7 @@
 
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { delimiter, dirname, extname, isAbsolute, join, parse, sep } from "node:path";
+import { delimiter, dirname, extname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { loadSculta } from "../lib/index.mjs";
@@ -169,15 +169,16 @@ function realPath(p, hops = 0) {
 // Empty = unrestricted (previous behaviour).
 const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
 
-function assertInsideRoots(p, what) {
-  if (!ROOTS.limited) return;
-  const real = realPath(p);
-  if (
+function insideRoots(real) {
+  return (
     real !== null &&
     ROOTS.dirs.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))
-  ) {
-    return;
-  }
+  );
+}
+
+function assertInsideRoots(p, what) {
+  if (!ROOTS.limited) return;
+  if (insideRoots(realPath(p))) return;
   if (ROOTS.dirs.length === 0) throw new Error(`${what} '${p}' refused: no --root folder could be resolved`);
   throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.dirs.join(", ")}`);
 }
@@ -545,7 +546,19 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
 }
 
 async function runServer() {
-  const logPath = parseLogPath(process.argv.slice(2), process.env.SCULTA_MCP_LOG);
+  // The journal is the operator's file: keep a relative --log where it was asked for.
+  const rawLogPath = parseLogPath(process.argv.slice(2), process.env.SCULTA_MCP_LOG);
+  const logPath = rawLogPath && resolve(rawLogPath);
+  // Launched from a folder outside every root (as MCP clients often are), start in the first
+  // root so a relative path such as "b.glb" lands there instead of being refused, as native does.
+  if (ROOTS.dirs.length > 0 && !insideRoots(realPath(process.cwd()))) {
+    try {
+      process.chdir(ROOTS.dirs[0]);
+    } catch (err) {
+      process.stderr.write(`ERR: cannot enter --root '${ROOTS.dirs[0]}': ${err.message}\n`);
+      process.exit(2);
+    }
+  }
   let engine = await loadSculta();
   const specPipe = engine.spec({ dialect: "pipe", gbnf: false });
   const tools = buildToolsSchema(specPipe);

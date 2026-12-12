@@ -751,6 +751,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The journal is the operator's file: keep a relative --log where it was asked for.
+    let log_path = log_path.map(|p| std::env::current_dir().map_or_else(|_| p.clone(), |cwd| cwd.join(&p)));
+    if let Err(e) = sculta_core::fs_roots::start_inside_roots(&roots) {
+        eprintln!("ERR: {e}");
+        std::process::exit(2);
+    }
     let _ = ROOTS.set(roots.clone());
     let stdin = io::stdin();
     let stdout = io::stdout();

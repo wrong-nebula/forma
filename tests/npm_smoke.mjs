@@ -1067,6 +1067,30 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "escape.stl")), false, escapeText);
   assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
   assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
+  // Started from a folder outside the root, as an MCP client does, a relative path lands in the
+  // root (the same as native); the journal stays where --log asked for it.
+  const relReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "b = box(1,1,1)", out: ["rel.glb"] } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { paths: ["rel-parts/b.stl"] } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: 'c = load("rel.glb")' } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { path: "../rel-escape.glb" } } },
+  ];
+  const relRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir, "--log", "rel.jsonl"], {
+    cwd: outsideDir,
+    input: relReqs.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    encoding: "utf-8",
+    env: { ...process.env, SCULTA_MCP_ROOT: "", SCULTA_MCP_LOG: "" },
+  });
+  const relResps = relRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+  for (const i of [0, 1, 2]) {
+    assert.equal(relResps[i].result.isError, false, relResps[i].result.content[0].text);
+  }
+  assert.ok(relResps[3].result.content[0].text.includes("outside the allowed --root"), relResps[3].result.content[0].text);
+  assert.ok(existsSync(join(rootDir, "rel.glb")) && existsSync(join(rootDir, "rel-parts", "b.stl")));
+  assert.equal(existsSync(join(outsideDir, "rel.glb")), false);
+  assert.equal(existsSync(join(tmp, "rel-escape.glb")), false);
+  assert.ok(existsSync(join(outsideDir, "rel.jsonl")), "the journal must stay in the launch folder");
+  assert.equal(existsSync(join(rootDir, "rel.jsonl")), false);
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

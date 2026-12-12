@@ -151,6 +151,24 @@ pub fn parse_mcp_root_args<S: AsRef<str>>(
     parse_roots_from(args.iter().map(AsRef::as_ref), env_root)
 }
 
+/// Make the first root the working folder when the current one is outside every root, so a
+/// relative path such as `b.glb` lands in a root instead of being refused. An MCP client often
+/// starts the server from a folder of its own. A working folder already inside a root is kept,
+/// so relative paths there resolve as before.
+pub fn start_inside_roots(roots: &[PathBuf]) -> Result<(), String> {
+    let Some(first) = roots.first() else {
+        return Ok(());
+    };
+    let inside = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| canonical_path(&cwd).ok())
+        .is_some_and(|cwd| roots.iter().any(|root| cwd.starts_with(root)));
+    if inside {
+        return Ok(());
+    }
+    std::env::set_current_dir(first).map_err(|e| format!("cannot enter --root '{}': {e}", first.display()))
+}
+
 /// Refuse `p` when roots are set and it does not resolve inside one of them.
 /// `what` names the path in the error (for example "output path" or "input path").
 pub fn check_inside_roots(roots: &[PathBuf], p: &str, what: &str) -> Result<(), String> {
