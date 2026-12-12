@@ -373,3 +373,45 @@ fn the_grammar_accepts_percent_and_the_new_calls() {
     assert!(SPEC_PIPE_GBNF.contains(r#"mul-expr   ::= unary-expr (ws ("*" | "/" | "%") ws unary-expr)*"#));
     assert!(SPEC_PIPE_GBNF.contains(r#"call       ::= ident "(" ws-nl arg-list? ws-nl ")""#));
 }
+
+#[test]
+fn len_counts_items_and_unicode_scalars() {
+    assert_num("len([])", 0.0);
+    assert_num("len([[1,2], [], true])", 3.0);
+    assert_num("len(xs='')", 0.0);
+    assert_num("len(\"日😀e\u{301}\")", 4.0);
+    assert_num("len(list=[i for i in range(5)])", 5.0);
+}
+
+#[test]
+fn sum_accepts_numeric_lists_and_comprehensions() {
+    assert_num("sum([])", 0.0);
+    assert_num("sum(list=[-3, 0.5, 2])", -0.5);
+    assert_num("sum(xs=[i*i for i in range(4)])", 14.0);
+    assert_num_in("sizes = [1,2,3]\nv = sum(sizes) / len(sizes)", 2.0);
+    assert_num_in("len = 7\nv = len + len([0])", 8.0);
+}
+
+#[test]
+fn list_helpers_require_one_unambiguous_argument() {
+    for name in ["len", "sum"] {
+        for args in ["[1], xs=[2]", "[1], list=[2]", "xs=[1], list=[2]"] {
+            assert_eq!(
+                err(&format!("v = {name}({args})")),
+                format!("line 1: {name}(): multiple values for argument 'xs'")
+            );
+        }
+        assert!(err(&format!("v = {name}()")).contains("missing argument 'xs'"));
+        assert!(err(&format!("v = {name}([], [])")).contains("at most 1 positional"));
+        assert!(err(&format!("v = {name}(items=[])")).contains("unknown keyword argument"));
+    }
+    assert_eq!(err("v = len(1)"), "line 1: len(): expected list or string");
+    assert_eq!(err("v = sum('12')"), "line 1: sum(): expected list of numbers");
+    for expr in ["sum([1, true])", "sum([1, [2]])", "sum([1, '2'])"] {
+        assert_eq!(err(&format!("v = {expr}")), "line 1: sum(): expected number");
+    }
+    assert_eq!(
+        err("a = 1\nv = sum([1e308, 1e308])"),
+        "line 2: sum(): non-finite numeric result (inf)"
+    );
+}
