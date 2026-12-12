@@ -5,6 +5,7 @@ use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
 /// Axis-aligned box centered at the origin with dimensions (sx, sy, sz).
@@ -251,6 +252,108 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
         m.add_face(smallvec![north, rings[last][iu], rings[last][j]], op_id, Some("surface"));
     }
     if u_segs >= MIN_ANALYTIC_CURVED_SEGS && v_segs >= 8 {
+        let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
+        let sr = SurfaceRef::new(sid, true);
+        for f in &mut m.faces {
+            f.surface = Some(sr);
+        }
+    }
+    if m.faces.len() >= 64 {
+        m.add_certificates(true, true);
+    }
+    m
+}
+
+/// Maximum subdivision level of [`make_icosphere`]: 20 * 4^5 = 20,480 faces.
+pub const MAX_ICOSPHERE_SUBDIV: usize = 5;
+
+/// Number of triangles an icosphere at `subdiv` has: 20 * 4^subdiv.
+pub fn icosphere_face_count(subdiv: usize) -> usize {
+    20usize.saturating_mul(4usize.saturating_pow(subdiv.min(31) as u32))
+}
+
+/// Icosphere centered at the origin: the 12 vertices and 20 faces of an icosahedron, each triangle
+/// split into four per subdivision level with the new vertices pushed out to the radius.
+pub fn make_icosphere(radius: f64, subdiv: usize, op_id: u32) -> PolyMesh {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return PolyMesh::new();
+    }
+    let subdiv = subdiv.min(MAX_ICOSPHERE_SUBDIV);
+    let t = (1.0 + 5.0_f64.sqrt()) * 0.5;
+    let mut verts = vec![
+        Vec3::new(-1.0, t, 0.0),
+        Vec3::new(1.0, t, 0.0),
+        Vec3::new(-1.0, -t, 0.0),
+        Vec3::new(1.0, -t, 0.0),
+        Vec3::new(0.0, -1.0, t),
+        Vec3::new(0.0, 1.0, t),
+        Vec3::new(0.0, -1.0, -t),
+        Vec3::new(0.0, 1.0, -t),
+        Vec3::new(t, 0.0, -1.0),
+        Vec3::new(t, 0.0, 1.0),
+        Vec3::new(-t, 0.0, -1.0),
+        Vec3::new(-t, 0.0, 1.0),
+    ];
+    for v in &mut verts {
+        *v = v.normalized() * radius;
+    }
+    let mut faces: Vec<[usize; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 0..subdiv {
+        let mut mids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut next = Vec::with_capacity(faces.len() * 4);
+        for tri in &faces {
+            let mut mid = [0usize; 3];
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                let key = if a < b { (a, b) } else { (b, a) };
+                mid[k] = *mids.entry(key).or_insert_with(|| {
+                    verts.push((verts[a] + verts[b]).normalized() * radius);
+                    verts.len() - 1
+                });
+            }
+            let [ab, bc, ca] = mid;
+            next.push([tri[0], ab, ca]);
+            next.push([tri[1], bc, ab]);
+            next.push([tri[2], ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        faces = next;
+    }
+    let mut m = PolyMesh::new();
+    for &v in &verts {
+        m.add_vert(v);
+    }
+    for tri in &faces {
+        m.add_face(
+            smallvec![tri[0], tri[1], tri[2]],
+            op_id,
+            Some("surface"),
+        );
+    }
+    m.ensure_outward_winding();
+    if subdiv >= 2 {
         let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
         let sr = SurfaceRef::new(sid, true);
         for f in &mut m.faces {
