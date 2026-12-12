@@ -6,7 +6,7 @@
  * named `view`, single-part `inspect(part=...)`, staleness tracking, and `--log`/`SCULTA_MCP_LOG`.
  */
 
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { appendFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { delimiter, dirname, extname, isAbsolute, join, parse, sep } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -90,19 +90,37 @@ function buildToolsSchema(specPipe) {
   ];
 }
 
+/**
+ * Read `--root DIR` (repeatable) and `SCULTA_MCP_ROOT=DIR[:DIR]`. An empty value would allow
+ * the whole working folder and a typo would allow nothing while looking set, so each one must
+ * name an existing folder or this throws. An unset or empty SCULTA_MCP_ROOT adds nothing.
+ */
 function parseRoots(argv, envRoot) {
-  const roots = [];
+  const raw = [];
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--root" && i + 1 < argv.length) {
-      roots.push(argv[++i]);
+    if (argv[i] === "--root") {
+      if (i + 1 >= argv.length) throw new Error("--root needs a folder");
+      raw.push(argv[++i]);
     } else if (argv[i].startsWith("--root=")) {
-      roots.push(argv[i].slice("--root=".length));
+      raw.push(argv[i].slice("--root=".length));
     }
   }
-  if (typeof envRoot === "string") roots.push(...envRoot.split(delimiter));
-  const given = roots.map((r) => r.trim()).filter(Boolean);
-  // A root that cannot be resolved allows nothing, as in the native server.
-  return { limited: given.length > 0, dirs: given.map((r) => realPath(r)).filter((r) => r !== null) };
+  if (typeof envRoot === "string" && envRoot !== "") raw.push(...envRoot.split(delimiter));
+  const dirs = raw.map((r) => {
+    const dir = r.trim();
+    let isDir = false;
+    try {
+      isDir = dir !== "" && statSync(dir).isDirectory();
+    } catch {
+      // Missing or unreadable: refused below.
+    }
+    if (!isDir) throw new Error(`--root '${dir}' is not a folder`);
+    // A folder that cannot be resolved (a drive-relative "C:foo" on Windows) would allow nothing.
+    const real = realPath(dir);
+    if (real === null) throw new Error(`--root '${dir}' cannot be resolved; give a full path`);
+    return real;
+  });
+  return { limited: dirs.length > 0, dirs };
 }
 
 /** Most symlinks followed while resolving one path, as Linux's own limit. */
@@ -165,9 +183,14 @@ function realPath(p, hops = 0) {
   }
 }
 
-// Opt-in file-access roots (`--root DIR`, repeatable, or `SCULTA_MCP_ROOT=DIR[:DIR]`).
-// Empty = unrestricted (previous behaviour).
-const ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
+// Opt-in file-access roots. None given = unrestricted (previous behaviour).
+let ROOTS;
+try {
+  ROOTS = parseRoots(process.argv.slice(2), process.env.SCULTA_MCP_ROOT);
+} catch (err) {
+  process.stderr.write(`ERR: ${err.message}\n`);
+  process.exit(2);
+}
 
 function assertInsideRoots(p, what) {
   if (!ROOTS.limited) return;
@@ -178,7 +201,6 @@ function assertInsideRoots(p, what) {
   ) {
     return;
   }
-  if (ROOTS.dirs.length === 0) throw new Error(`${what} '${p}' refused: no --root folder could be resolved`);
   throw new Error(`${what} '${p}' is outside the allowed --root folder(s): ${ROOTS.dirs.join(", ")}`);
 }
 

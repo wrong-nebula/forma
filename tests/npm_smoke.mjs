@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, statSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { delimiter, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadSculta, evalPipe, exportMesh, renderPng, drawSvg, getSpec, getSpecTopic } from "../lib/index.mjs";
 import {
@@ -1075,6 +1075,26 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "newdir")), false, `.blend export left the root: ${blendText}`);
   assert.ok(existsSync(join(rootDir, "x", "newdir", "b.blend")), blendText);
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");
+
+  // 7. A blank, bare or missing --root, or a SCULTA_MCP_ROOT naming no folder, stops the
+  // server with exit 2. Each used to start it with no limit at all, or a limit that looked set.
+  const badRoots = [
+    [["--root", ""], {}, "--root '' is not a folder"],
+    [["--root="], {}, "--root '' is not a folder"],
+    [["--root"], {}, "--root needs a folder"],
+    [["--root", join(tmp, "no-such-folder")], {}, "no-such-folder' is not a folder"],
+    [[], { SCULTA_MCP_ROOT: delimiter }, "--root '' is not a folder"],
+  ];
+  for (const [args, env, message] of badRoots) {
+    const run = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), ...args], {
+      input: "",
+      env: { ...process.env, ...env },
+      encoding: "utf-8",
+    });
+    assert.equal(run.status, 2, `bad root ${JSON.stringify([args, env])} must exit 2, got ${run.status}: ${run.stderr}`);
+    assert.ok(run.stderr.includes(message), `bad root ${JSON.stringify([args, env])}: ${run.stderr}`);
+  }
+  console.log("PASS 7/7: MCP --root refuses blank, bare and missing roots (exit 2)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
