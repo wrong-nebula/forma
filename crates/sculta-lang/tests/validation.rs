@@ -552,6 +552,25 @@ fn pipe_spec_kwargs_extrude2d_z0_and_readable_syntax_errors() {
 }
 
 #[test]
+fn pipe_nesting_limit_names_the_depth_a_script_can_write() {
+    let err = pipe_err(&format!("x = {}1{}", "(".repeat(200), ")".repeat(200)));
+    let deep: usize = err
+        .split("about ")
+        .nth(1)
+        .and_then(|rest| rest.split(" deep").next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no 'about N deep' in: {err}"));
+    for (open, close) in [("(", ")"), ("[", "]"), ("abs(", ")")] {
+        let nested = |n: usize| format!("x = {}1{}", open.repeat(n), close.repeat(n));
+        let mut s = Scene::new();
+        if let Err(e) = eval_script(&mut s, Dialect::Pipe, &nested(deep)) {
+            panic!("{deep} levels of {open} should evaluate: {e}");
+        }
+        assert!(pipe_err(&nested(deep + 1)).contains("nesting exceeds limit"), "{open} x {}", deep + 1);
+    }
+}
+
+#[test]
 fn pipe_rejects_non_finite_numbers_where_they_are_written() {
     // `1e999` overflows f64 to inf, and so does `deg()` of a huge value. Strict mode let that reach
     // a material colour (a bare `inf` in the GLB JSON, which no loader can parse) and only caught it

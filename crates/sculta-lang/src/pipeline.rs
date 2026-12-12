@@ -1051,9 +1051,13 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> Result<(), String> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
+            // A bracket or call enters two parser levels (pipe, then unary), and the
+            // statement itself takes the first two.
             return Err(format!(
-                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH})",
-                self.line()
+                "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH} parser levels; \
+                 a bracket or call takes two, so about {} deep)",
+                self.line(),
+                MAX_PARSE_DEPTH / 2 - 1
             ));
         }
         Ok(())
