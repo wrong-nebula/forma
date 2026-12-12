@@ -1654,7 +1654,7 @@ impl Scene {
             || sz <= 1e-9
         {
             return Err(SceneError::OpFailed(format!(
-                "box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"
+                "box requires dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"
             )));
         }
         let op = self.next_op();

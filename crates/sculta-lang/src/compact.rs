@@ -94,7 +94,7 @@ fn parse_prim(
             let sz = parse_f(tokens[idx + 2], line)?;
             idx += 3;
             if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
-                return Err(format!("line {line}: box requires positive dimensions (sx={sx}, sy={sy}, sz={sz})"));
+                return Err(format!("line {line}: box requires dimensions > 1e-9 (sx={sx}, sy={sy}, sz={sz})"));
             }
             sculta_core::primitives::make_box(sx, sy, sz, op_id)
         }

@@ -124,8 +124,10 @@ fn glb_import_ignores_base_color_alpha_for_opaque_materials() {
 #[test]
 fn remesh_voxel_handles_huge_and_infinite_voxel_size() {
     let b = make_box(1.0, 1.0, 1.0, 1);
-    let r_inf = remesh_voxel(&b, f64::INFINITY, 1).expect("inf voxel size must not panic");
-    assert!(!r_inf.faces.is_empty());
+    // Non-finite voxel sizes are rejected (0 selects auto); huge finite ones clamp.
+    for vs in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(remesh_voxel(&b, vs, 1).is_err(), "{vs} must be rejected");
+    }
 
     let mut s = Scene::new();
     let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1) | remesh(1e308)")

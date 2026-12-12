@@ -11,6 +11,11 @@ use smallvec::smallvec;
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
 /// than brute-force O(N^3 * T) winding numbers while staying 100% watertight and deterministic!
 pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
+    if !voxel_size.is_finite() || voxel_size < 0.0 {
+        return Err(format!(
+            "remesh: voxel_size must be >= 0 (got {voxel_size}); 0 selects the auto size (diag/28)"
+        ));
+    }
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("remesh: empty mesh".into());
     }
