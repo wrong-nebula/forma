@@ -70,6 +70,27 @@ Sculta ships two command-line executables backed by the same `sculta-lang` and `
 | `2` | Invalid CLI argument, missing required flag value, or unknown subcommand. |
 | `3` | Strict manifold/invariant check failed (`--strict` auto-rollback or `obs.ok == false`, e.g. `WT!=ok`, `NM>0`, self-intersection). |
 
+## Lint codes
+
+`sculta lint`, `eval --critique`, MCP `inspect({ lint: true })` and JS `session.lint()` report these codes.
+Thresholds are given for the `general` (default), `mechanical` and `print` profiles (`--profile`).
+
+| Code | Severity | Reported when |
+| --- | --- | --- |
+| `INVALID_SOLID` | warn | The part is not a valid closed solid: open, non-manifold, inconsistent winding, a non-finite vertex, or negligible volume. The other per-part checks are skipped for it. |
+| `FLOATING_SHELL` | warn | One part has more than one shell (a part made only of `text3d` is exempt). |
+| `DEGENERATE_FACES` | warn | More than 0.5% of the part's faces are slivers (all profiles). |
+| `THIN_WALL` | warn | The mean wall `2 * volume / area` is under 0.5% / 0.5% / 1% of the part's bbox diagonal. |
+| `EXTREME_ASPECT` | warn | Longest over shortest bbox side is over 45 / 25 / 20, or over 200 / 100 / 80 for a flat sheet (middle side at least 3x the shortest). |
+| `RAW_BOX` | info | Only with `--raw-box`: the scene's single part is a plain 8-vertex, 6-face box. |
+| `OVERLAPPING_SHELLS` | warn | Shells of one valid part, or of an instance prototype, pass through each other. |
+| `SELF_INTERSECTION` | warn | Faces of one shell pass through each other. |
+| `PART_INTERSECTION` | warn | Two parts interpenetrate (contact kind `INTERSECTING`). |
+| `GRAZING_GAP` | warn | Two parts do not touch but are closer than 0.03% / 0.05% / 0.05% of the diagonal of their joint bbox, or than `--contact-tolerance LEN` when given (contact kind `NEAR_GAP`). |
+| `CONTACT_CHECK_INCOMPLETE` | warn | The contact check reached its budget of 4,096 part pairs, so some pairs were not checked. Reported on `scene`. |
+| `SCULTA_BOOLEAN_APPROXIMATE` | warn | A Boolean operation in the scene history used a shifted tool. The shift distance does not bound the error in the result. Reported on `scene`. |
+| `EMPTY_SCENE` | warn | The scene has no part or instance to check. Reported on `scene`; `eval --critique` leaves it out, because the observation already says `parts=0`. |
+
 ## Environment variables
 
 | Variable | Surface | Default | Effect |
